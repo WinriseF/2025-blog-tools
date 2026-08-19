@@ -81,6 +81,25 @@ pub struct RepositoryOverview {
     pub stash_count: usize,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RepositoryEntryKind {
+    File,
+    Directory,
+    Symlink,
+    Submodule,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepositoryTreeEntry {
+    pub name: String,
+    pub path: String,
+    pub kind: RepositoryEntryKind,
+    pub size: Option<u64>,
+    pub is_binary: bool,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DiffSummary {

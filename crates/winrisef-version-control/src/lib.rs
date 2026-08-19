@@ -5,7 +5,8 @@ mod repository;
 pub use export::{ExportFormat, ExportLayout, ExportOptions};
 pub use models::{
     ConflictPerspective, DiffFile, DiffSession, DiffSummary, GitRef, GitRefKind, GraphCommit,
-    PreviewContent, RepositoryOverview, RevisionRef, WorkingTreeGroup,
+    PreviewContent, RepositoryEntryKind, RepositoryOverview, RepositoryTreeEntry, RevisionRef,
+    WorkingTreeGroup,
 };
 pub use repository::{RepositoryReader, VcsError};
 

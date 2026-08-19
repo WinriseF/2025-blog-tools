@@ -84,6 +84,22 @@ pub(crate) enum BridgeInput {
         skip: usize,
         limit: usize,
     },
+    GetDirectoryPage {
+        #[serde(rename = "requestId")]
+        request_id: u32,
+        #[serde(rename = "repositoryId")]
+        repository_id: String,
+        path: String,
+        skip: usize,
+        limit: usize,
+    },
+    OpenRepositoryFile {
+        #[serde(rename = "requestId")]
+        request_id: u32,
+        #[serde(rename = "repositoryId")]
+        repository_id: String,
+        path: String,
+    },
     OpenDiff {
         #[serde(rename = "requestId")]
         request_id: u32,
@@ -375,6 +391,46 @@ impl VersionControlManager {
             "history item exceeds the control frame budget",
             "failed to encode the history page",
         )
+    }
+
+    fn directory(
+        &self,
+        repository_id: &str,
+        path: &str,
+        skip: usize,
+        limit: usize,
+    ) -> anyhow::Result<Value> {
+        let state = self.lock()?;
+        let repository = self.ensure_repository(&state, repository_id)?;
+        let entries = match &repository.backend {
+            RepositoryBackend::Git(reader) => reader.directory(path)?,
+            RepositoryBackend::Svn(repository) => repository.directory(path)?,
+        };
+        let total = entries.len();
+        let page = entries
+            .into_iter()
+            .skip(skip)
+            .take(limit.clamp(1, MAX_FILE_PAGE))
+            .collect::<Vec<_>>();
+        bounded_page(
+            page,
+            |len| (skip + len, skip + len < total),
+            "repository entry exceeds the control frame budget",
+            "failed to encode the repository directory page",
+        )
+    }
+
+    fn repository_file(
+        &self,
+        repository_id: &str,
+        path: &str,
+    ) -> anyhow::Result<Arc<winrisef_version_control::PreviewContent>> {
+        let state = self.lock()?;
+        let repository = self.ensure_repository(&state, repository_id)?;
+        match &repository.backend {
+            RepositoryBackend::Git(reader) => Ok(Arc::new(reader.repository_file(path)?)),
+            RepositoryBackend::Svn(repository) => repository.repository_file(path),
+        }
     }
 
     fn open_diff(
@@ -758,6 +814,24 @@ async fn handle_input(
             request_id,
             BlockingTask::History(repository_id, query, skip, limit),
         ),
+        BridgeInput::GetDirectoryPage {
+            request_id,
+            repository_id,
+            path,
+            skip,
+            limit,
+        } => (
+            request_id,
+            BlockingTask::Directory(repository_id, path, skip, limit),
+        ),
+        BridgeInput::OpenRepositoryFile {
+            request_id,
+            repository_id,
+            path,
+        } => (
+            request_id,
+            BlockingTask::RepositoryFile(repository_id, path),
+        ),
         BridgeInput::OpenDiff {
             request_id,
             repository_id,
@@ -840,6 +914,8 @@ enum BlockingTask {
     Overview(String),
     Refresh(String),
     History(String, Option<String>, usize, usize),
+    Directory(String, String, usize, usize),
+    RepositoryFile(String, String),
     OpenDiff(String, RevisionRef, RevisionRef, WorkingTreeGroup),
     Files(String, String, usize, usize),
     Preview(String, String, u32, ConflictPerspective, PreviewMode),
@@ -861,6 +937,12 @@ fn run_task(manager: &VersionControlManager, task: BlockingTask) -> anyhow::Resu
         BlockingTask::Refresh(id) => manager.refresh(&id)?,
         BlockingTask::History(id, query, skip, limit) => {
             manager.history(&id, query.as_deref(), skip, limit)?
+        }
+        BlockingTask::Directory(id, path, skip, limit) => {
+            manager.directory(&id, &path, skip, limit)?
+        }
+        BlockingTask::RepositoryFile(id, path) => {
+            return Ok(TaskResult::Preview(manager.repository_file(&id, &path)?));
         }
         BlockingTask::OpenDiff(id, old, new, group) => manager.open_diff(&id, old, new, group)?,
         BlockingTask::Files(id, diff, skip, limit) => {

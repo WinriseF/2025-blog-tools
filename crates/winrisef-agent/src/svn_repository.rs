@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fs,
     io::Read,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -10,7 +10,8 @@ use anyhow::Context;
 use serde::Serialize;
 use serde_json::{Value, json};
 use winrisef_version_control::{
-    ConflictPerspective, PreviewContent, RevisionRef, WorkingTreeGroup,
+    ConflictPerspective, PreviewContent, RepositoryEntryKind, RepositoryTreeEntry, RevisionRef,
+    WorkingTreeGroup,
 };
 
 use crate::svn_cli::{SvnCli, SvnDiffSummaryEntry, SvnError, SvnRepositoryInfo, SvnStatusEntry};
@@ -288,6 +289,62 @@ impl SvnRepository {
                 "historyConnected": self.history_connected,
                 "networkRequiredForHistory": !self.history_connected
             }
+        }))
+    }
+
+    pub fn directory(&self, relative: &str) -> anyhow::Result<Vec<RepositoryTreeEntry>> {
+        let (target, parent) = checked_repository_path(&self.info.root_path, relative)?;
+        anyhow::ensure!(target.is_dir(), "selected SVN path is not a directory");
+        let mut entries = Vec::new();
+        for item in fs::read_dir(target)? {
+            let item = item?;
+            let Some(name) = item.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name == ".svn" || name == ".git" {
+                continue;
+            }
+            let metadata = fs::symlink_metadata(item.path())?;
+            let kind = if metadata.file_type().is_symlink() {
+                RepositoryEntryKind::Symlink
+            } else if metadata.is_dir() {
+                RepositoryEntryKind::Directory
+            } else {
+                RepositoryEntryKind::File
+            };
+            let path = join_repository_path(&parent, &name);
+            entries.push(RepositoryTreeEntry {
+                name,
+                path: path.clone(),
+                kind,
+                size: (kind == RepositoryEntryKind::File).then_some(metadata.len()),
+                is_binary: kind == RepositoryEntryKind::File && is_binary_path(&path),
+            });
+        }
+        sort_repository_entries(&mut entries);
+        Ok(entries)
+    }
+
+    pub fn repository_file(&self, relative: &str) -> anyhow::Result<Arc<PreviewContent>> {
+        let (target, normalized) = checked_repository_path(&self.info.root_path, relative)?;
+        anyhow::ensure!(!normalized.is_empty(), "selected SVN path is invalid");
+        let metadata = fs::symlink_metadata(&target)?;
+        anyhow::ensure!(metadata.is_file(), "selected SVN path is not a file");
+        anyhow::ensure!(
+            metadata.len() <= PREVIEW_LIMIT as u64,
+            "selected SVN file is too large"
+        );
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        fs::File::open(target)?
+            .take(PREVIEW_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        anyhow::ensure!(bytes.len() <= PREVIEW_LIMIT, "selected SVN file is too large");
+        anyhow::ensure!(!looks_binary(&bytes), "selected SVN file is binary");
+        let modified = String::from_utf8(bytes).context("selected SVN file is not UTF-8 text")?;
+        Ok(Arc::new(PreviewContent {
+            original: String::new(),
+            modified,
+            perspective: ConflictPerspective::HeadToWorking,
         }))
     }
 
@@ -955,6 +1012,71 @@ fn source_cache_key(path: &str, source: &SvnContentSource) -> Option<String> {
 
 fn looks_binary(bytes: &[u8]) -> bool {
     bytes.contains(&0)
+}
+
+fn checked_repository_path(root: &Path, relative: &str) -> anyhow::Result<(PathBuf, String)> {
+    let mut target = root.to_path_buf();
+    let mut parts = Vec::new();
+    for component in Path::new(relative).components() {
+        match component {
+            Component::Normal(part) => {
+                let part = part.to_str().context("repository path is not valid UTF-8")?;
+                target.push(part);
+                anyhow::ensure!(
+                    !fs::symlink_metadata(&target)?.file_type().is_symlink(),
+                    "repository path contains a symbolic link"
+                );
+                parts.push(part.to_owned());
+            }
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
+                anyhow::bail!("repository path is invalid")
+            }
+        }
+    }
+    Ok((target, parts.join("/")))
+}
+
+fn join_repository_path(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+fn sort_repository_entries(entries: &mut [RepositoryTreeEntry]) {
+    entries.sort_by(|left, right| {
+        repository_entry_rank(left.kind)
+            .cmp(&repository_entry_rank(right.kind))
+            .then_with(|| left.name.to_lowercase().cmp(&right.name.to_lowercase()))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+}
+
+fn repository_entry_rank(kind: RepositoryEntryKind) -> u8 {
+    match kind {
+        RepositoryEntryKind::Directory => 0,
+        RepositoryEntryKind::Submodule => 1,
+        RepositoryEntryKind::File => 2,
+        RepositoryEntryKind::Symlink => 3,
+    }
+}
+
+fn is_binary_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "7z" | "avi" | "bin" | "bmp" | "class" | "dll" | "doc" | "docx"
+                    | "eot" | "exe" | "gif" | "gz" | "ico" | "jpeg" | "jpg" | "mkv"
+                    | "mov" | "mp3" | "mp4" | "otf" | "pdf" | "png" | "ppt" | "pptx"
+                    | "rar" | "so" | "tar" | "tif" | "tiff" | "ttf" | "wav" | "webm"
+                    | "webp" | "woff" | "woff2" | "xls" | "xlsx" | "zip"
+            )
+        })
 }
 
 fn truncate(value: &str, limit: usize) -> String {

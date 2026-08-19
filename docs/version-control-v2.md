@@ -13,11 +13,59 @@ Version Control V2 is a local-first, read-mostly protocol exposed by the portabl
 
 ## Control messages
 
-The first message is `hello` with protocol version `2` and the one-time launch token. Supported commands are `select-repository`, `open-repository-candidate`, `connect-history`, `close-repository`, `get-repository-overview`, `refresh-repository`, `get-history-page`, `open-diff`, `get-diff-files-page`, `open-file-preview`, `prepare-export`, `confirm-export`, and `cancel-export`.
+The first message is `hello` with protocol version `2` and the one-time launch token. Supported commands are `select-repository`, `open-repository-candidate`, `connect-history`, `close-repository`, `get-repository-overview`, `refresh-repository`, `get-history-page`, `get-directory-page`, `open-repository-file`, `open-diff`, `get-diff-files-page`, `open-file-preview`, `prepare-export`, `confirm-export`, and `cancel-export`.
 
-Every request after hello has a numeric `requestId`. Repository, diff, file, revision, and export references are created or validated by the Agent. The browser cannot submit a filesystem path. SVN accepts `empty` as revision 0, decimal `r<N>` commit IDs, and the working tree only as the right-hand revision; stash, index, malformed IDs, and a left-hand working tree are rejected instead of being reinterpreted. History and file pages are reduced until their serialized response fits the control-frame budget.
+Every request after hello has a numeric `requestId`. Repository, diff, file, revision, and export references are created or validated by the Agent. The browser cannot submit an absolute filesystem path; repository tree and source requests accept only validated repository-relative paths. SVN accepts `empty` as revision 0, decimal `r<N>` commit IDs, and the working tree only as the right-hand revision; stash, index, malformed IDs, and a left-hand working tree are rejected instead of being reinterpreted. History and file pages are reduced until their serialized response fits the control-frame budget.
 
 `prepare-export` sends file selection as `{ mode: include|exclude, ranges: [[startId, endId], ...] }` with sorted, non-overlapping inclusive ranges. The browser chooses the shorter include/exclude representation, and the Agent expands and validates it against the authorized Diff. This keeps the normal all-files and directory-selection cases within the control-frame budget without accepting arbitrary paths.
+
+### Repository tree and current source
+
+`get-directory-page` reads one directory from the already selected repository. The request is:
+
+```json
+{
+  "type": "get-directory-page",
+  "requestId": 1,
+  "repositoryId": "opaque-repository-id",
+  "path": "src/lib",
+  "skip": 0,
+  "limit": 96
+}
+```
+
+`path` is repository-relative and uses `/` separators. The empty string selects the repository root. Absolute paths, drive prefixes, `..`, and symlink components are rejected. Filesystem directory enumeration omits `.git` and `.svn` entries. `limit` is clamped to `1..=128`, and the returned page can be shortened again to keep the serialized response below the control-frame budget. The result is:
+
+```json
+{
+  "items": [
+    {
+      "name": "renderer.ts",
+      "path": "src/lib/renderer.ts",
+      "kind": "file",
+      "size": 4096,
+      "isBinary": false
+    }
+  ],
+  "nextSkip": 1,
+  "hasMore": false
+}
+```
+
+`kind` is one of `file`, `directory`, `symlink`, or `submodule`. `size` is present only for regular files. `isBinary` is an early extension-based hint for the browser UI; it does not replace the source validation performed when a file is opened. Git working trees and SVN working copies enumerate their current filesystem contents. A bare Git repository enumerates the current `HEAD` tree and can report Git symlinks and gitlinks as metadata entries.
+
+`open-repository-file` opens current source content rather than a revision-to-revision Diff. The request contains `repositoryId` and the same validated repository-relative `path`:
+
+```json
+{
+  "type": "open-repository-file",
+  "requestId": 2,
+  "repositoryId": "opaque-repository-id",
+  "path": "src/lib/renderer.ts"
+}
+```
+
+The control response acknowledges the request with `{ "stream": true, "originalBytes": 0, "modifiedBytes": N }`, followed by the standard Agent-to-browser preview stream. The file content is sent as the `modified` UTF-8 side; the `original` side is empty. Current source reads are limited to 2 MiB, reject NUL/binary content and invalid UTF-8, and do not follow symlinks. Directories, symlinks, entries classified as submodules, missing paths, and oversized files do not produce source content. Use `open-file-preview` for Diff or conflict perspectives.
 
 Diff sessions keep one bounded metadata record per changed path and the Agent retains at most three sessions. The Agent locates `svn.exe` once per process; `svn info --xml` validates that executable and identifies the selected working copy. A working-copy Diff combines `svn status --xml --verbose` for worktree-only/conflict metadata with `svn diff --summarize` for authoritative A/M/D/property metadata and node kinds, including deleted directories. Historical comparisons use only the summary. Each SVN Diff runs one complete `svn diff --git` and incrementally parses its stdout through a fixed 64KiB read buffer; the Agent never reconstructs the complete command output. Text-hunk counters and binary metadata remain complete, while an individual Patch body retains at most 2MiB and the three-range Patch cache retains at most 32MiB. Malformed byte sequences are replaced only in retained review text, so one non-UTF-8 file cannot fail the whole workspace. Unversioned files receive only an 8KiB NUL-byte probe while Diff metadata is built; their complete body is read only when that file is previewed. `refresh-repository` invalidates worktree-sensitive status, summary, Patch, and source caches. Commit-to-commit comparisons do not read or attach current worktree status. Closing the control session invalidates repository state and cancels any active export.
 
@@ -27,7 +75,7 @@ Diff sessions keep one bounded metadata record per changed path and the Agent re
 
 ```text
 u32 metadataLength
-metadata JSON { requestId, originalBytes, modifiedBytes }
+metadata JSON { requestId, originalBytes, modifiedBytes, contentType, perspective }
 original UTF-8 bytes
 modified UTF-8 bytes
 ```

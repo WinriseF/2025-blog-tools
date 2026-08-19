@@ -21,7 +21,7 @@
 - `winrisef-core`：协议、extent 覆盖检查和有界 buffer pool；
 - `winrisef-agent`：Windows 协议注册、启动回调、P-256 临时证书、Origin/token 鉴权、Local Bridge V3、文件选择/保存、LNA HTTP、WebTransport 和本机 positional I/O；
 - Native File V1：全局单个 native transfer、`.part`、sync、原子完成与取消清理；大于等于 64MiB 的普通文件可走原生数据面；
-- Version Control Bridge V2：Git/SVN 工作副本识别、历史、Diff、文本预览，以及 Git Diff 的显式导出；
+- Version Control Bridge V2：Git/SVN 工作副本识别、仓库文件树、当前源码预览、历史、Diff、文本预览，以及 Git Diff 的显式导出；
 - memory benchmark 仍保留，作为 LNA HTTP 与 WebTransport 数据面性能诊断工具，不是功能完成状态的替代品。
 
 正式 TypeScript adapter 位于：

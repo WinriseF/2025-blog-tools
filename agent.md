@@ -1,6 +1,6 @@
 # WinriseF Toolbox Agent：项目架构与工作说明
 
-更新日期：2026-07-31
+更新日期：2026-08-19
 
 适用仓库：`E:\Project\PROJECT\2025-blog-tools`
 
@@ -490,7 +490,7 @@ unbounded channel
 
 Agent 支持 `winrisef://launch?...&feature=version-control`。该模式与 transfer 共用单实例互斥，但只绑定 `127.0.0.1` WebTransport 与 `/winrisef/version-control/v2`，不初始化 LAN HTTP、文件传输、地址发现或防火墙授权。重复启动通过回调返回稳定的 `agent_busy`。
 
-`crates/winrisef-version-control` 继续作为独立 Git 读取内核，使用仅启用本地能力的 vendored `git2/libgit2`，不启用 SSH/HTTPS/OpenSSL，也不依赖 `git.exe`。SVN 由 Agent 的 `svn_cli`/`svn_repository` 适配器调用系统 `svn.exe`，不读取 `.svn/wc.db`、不经过 shell，并固定 `--non-interactive --no-auth-cache`；Windows 上所有 SVN 子进程统一以 `CREATE_NO_WINDOW` 后台启动。普通命令的 stdout/stderr 并发排空且维持 45 秒超时；全量 `svn diff --git` 改为 64KiB 固定缓冲的增量解析，独立使用 120 秒和 512MiB 处理预算，该预算不会预分配或常驻同等内存。网页只能以 Agent 生成的 repository/diff/file/export ID 调用；目录和保存目标只由 `rfd` 系统对话框产生。控制帧维持 64KiB 并按序列化预算分页，源码预览走独立单向流。目录同时包含 Git 和 SVN 时，Agent 返回候选 ID，网页必须显式选择后才打开。
+`crates/winrisef-version-control` 继续作为独立 Git 读取内核，使用仅启用本地能力的 vendored `git2/libgit2`，不启用 SSH/HTTPS/OpenSSL，也不依赖 `git.exe`。SVN 由 Agent 的 `svn_cli`/`svn_repository` 适配器调用系统 `svn.exe`，不读取 `.svn/wc.db`、不经过 shell，并固定 `--non-interactive --no-auth-cache`；Windows 上所有 SVN 子进程统一以 `CREATE_NO_WINDOW` 后台启动。普通命令的 stdout/stderr 并发排空且维持 45 秒超时；全量 `svn diff --git` 改为 64KiB 固定缓冲的增量解析，独立使用 120 秒和 512MiB 处理预算，该预算不会预分配或常驻同等内存。网页只能以 Agent 生成的 repository/diff/file/export ID 调用；仓库根目录由 `rfd` 系统对话框授权，之后的 `get-directory-page` 和 `open-repository-file` 只接受经过校验的仓库相对路径，不接受任意绝对路径。目录结果按控制帧预算分页，当前源码预览走独立单向流并限制为 2MiB。目录同时包含 Git 和 SVN 时，Agent 返回候选 ID，网页必须显式选择后才打开。
 
 只读范围包含历史、HEAD/本地与已有远程引用、标签、stash、HEAD reflog 删除分支提示、工作区与冲突 stage。禁止 checkout/switch、fetch/pull/push、stage、commit、restore/reset 和 stash 写操作。导出是唯一写入例外：系统保存框、仓库内二次确认、同目录临时文件、sync 与原子完成，失败、取消或 Bridge 会话退出时清理临时文件。
 
