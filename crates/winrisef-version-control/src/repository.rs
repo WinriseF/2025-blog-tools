@@ -107,15 +107,17 @@ impl RepositoryReader {
             let mut options = StatusOptions::new();
             options
                 .include_untracked(true)
-                .recurse_untracked_dirs(true)
+                .recurse_untracked_dirs(false)
                 .renames_head_to_index(true)
                 .renames_index_to_workdir(true);
-            for entry in repository.statuses(Some(&mut options))?.iter() {
-                let status = entry.status();
-                has_staged_changes |= is_index_status(status);
-                has_unstaged_changes |= is_worktree_status(status);
-                has_untracked_files |= status.contains(Status::WT_NEW);
-                conflicted_count += usize::from(status.contains(Status::CONFLICTED));
+            if let Ok(statuses) = repository.statuses(Some(&mut options)) {
+                for entry in statuses.iter() {
+                    let status = entry.status();
+                    has_staged_changes |= is_index_status(status);
+                    has_unstaged_changes |= is_worktree_status(status);
+                    has_untracked_files |= status.contains(Status::WT_NEW);
+                    conflicted_count += usize::from(status.contains(Status::CONFLICTED));
+                }
             }
         }
 
@@ -269,27 +271,34 @@ fn filesystem_directory(
     let parent = parts.join("/");
     let mut entries = Vec::new();
     for item in fs::read_dir(target)? {
-        let item = item?;
+        let Ok(item) = item else {
+            continue;
+        };
         let Some(name) = item.file_name().to_str().map(str::to_owned) else {
             continue;
         };
         if name == ".git" || name == ".svn" {
             continue;
         }
-        let metadata = fs::symlink_metadata(item.path())?;
-        let kind = if metadata.file_type().is_symlink() {
+        let Ok(file_type) = item.file_type() else {
+            continue;
+        };
+        let kind = if file_type.is_symlink() {
             RepositoryEntryKind::Symlink
-        } else if metadata.is_dir() {
+        } else if file_type.is_dir() {
             RepositoryEntryKind::Directory
         } else {
             RepositoryEntryKind::File
         };
         let path = join_repository_path(&parent, &name);
+        let size = (kind == RepositoryEntryKind::File)
+            .then(|| item.metadata().ok().map(|metadata| metadata.len()))
+            .flatten();
         entries.push(RepositoryTreeEntry {
             name,
             path: path.clone(),
             kind,
-            size: (kind == RepositoryEntryKind::File).then_some(metadata.len()),
+            size,
             is_binary: kind == RepositoryEntryKind::File && is_binary_path(&path),
         });
     }

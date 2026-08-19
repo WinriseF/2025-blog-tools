@@ -64,7 +64,27 @@ fn build_diff<'repo>(
     new_revision: &RevisionRef,
     group: WorkingTreeGroup,
 ) -> Result<(Diff<'repo>, NewSide), VcsError> {
-    let mut options = diff_options();
+    let recursive = matches!(new_revision, RevisionRef::WorkingTree);
+    match build_diff_once(repository, old_revision, new_revision, group, recursive) {
+        Ok(result) => Ok(result),
+        Err(first_error) if recursive => {
+            match build_diff_once(repository, old_revision, new_revision, group, false) {
+                Ok(result) => Ok(result),
+                Err(_) => Err(first_error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn build_diff_once<'repo>(
+    repository: &'repo Repository,
+    old_revision: &RevisionRef,
+    new_revision: &RevisionRef,
+    group: WorkingTreeGroup,
+    recurse_untracked_dirs: bool,
+) -> Result<(Diff<'repo>, NewSide), VcsError> {
+    let mut options = diff_options(recurse_untracked_dirs);
     let (mut diff, new_side) = match (old_revision, new_revision, group) {
         (_, RevisionRef::WorkingTree, WorkingTreeGroup::Unstaged) => (
             repository.diff_index_to_workdir(None, Some(&mut options))?,
@@ -121,11 +141,11 @@ fn records_from_diff(
     diff: &Diff<'_>,
     new_side: NewSide,
 ) -> Result<Vec<DiffRecord>, VcsError> {
-    let line_stats = collect_line_stats(diff)?;
+    let line_stats = collect_line_stats(diff).unwrap_or_default();
     let statuses = if new_side == NewSide::Tree {
         HashMap::new()
     } else {
-        worktree_statuses(repository)?
+        worktree_statuses(repository)
     };
     let mut records = Vec::new();
     for delta in diff.deltas() {
@@ -214,11 +234,11 @@ fn finish_session(
     }
 }
 
-fn diff_options() -> DiffOptions {
+fn diff_options(recurse_untracked_dirs: bool) -> DiffOptions {
     let mut options = DiffOptions::new();
     options
         .include_untracked(true)
-        .recurse_untracked_dirs(true)
+        .recurse_untracked_dirs(recurse_untracked_dirs)
         .show_untracked_content(true)
         .include_typechange(true);
     options
@@ -257,18 +277,22 @@ fn delta_status(status: Delta) -> &'static str {
     }
 }
 
-fn worktree_statuses(repository: &Repository) -> Result<HashMap<String, Status>, VcsError> {
+fn worktree_statuses(repository: &Repository) -> HashMap<String, Status> {
     let mut options = StatusOptions::new();
     options
         .include_untracked(true)
         .recurse_untracked_dirs(true)
         .renames_head_to_index(true)
         .renames_index_to_workdir(true);
-    Ok(repository
-        .statuses(Some(&mut options))?
-        .iter()
-        .filter_map(|entry| entry.path().map(|path| (path.to_owned(), entry.status())))
-        .collect())
+    repository
+        .statuses(Some(&mut options))
+        .map(|statuses| {
+            statuses
+                .iter()
+                .filter_map(|entry| entry.path().map(|path| (path.to_owned(), entry.status())))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn worktree_groups(status: Status, delta: Delta) -> Vec<WorkingTreeGroup> {
@@ -334,21 +358,29 @@ fn source_info(
             Ok((blob.size(), binary))
         }
         ContentSource::Workdir(relative_path) => {
-            let root = workdir.ok_or(VcsError::InvalidRevision)?;
+            let Some(root) = workdir else {
+                return Ok((0, false));
+            };
             let path = root.join(relative_path);
-            let metadata = fs::symlink_metadata(&path)?;
+            let Ok(metadata) = fs::symlink_metadata(&path) else {
+                return Ok((0, false));
+            };
             if metadata.file_type().is_symlink() {
-                let target = fs::read_link(path)?;
+                let Ok(target) = fs::read_link(path) else {
+                    return Ok((0, false));
+                };
                 let bytes = target.to_string_lossy();
                 return Ok((bytes.len(), false));
             }
             let size = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
             let binary = if size <= EXPORT_SIDE_LIMIT {
-                invalid_workdir_text(&path)?
+                invalid_workdir_text(&path).unwrap_or(false)
             } else {
                 let mut sample = [0_u8; 8 * 1024];
-                let count = File::open(path)?.read(&mut sample)?;
-                binary_sample(&sample[..count])
+                File::open(path)
+                    .and_then(|mut file| file.read(&mut sample))
+                    .map(|count| binary_sample(&sample[..count]))
+                    .unwrap_or(false)
             };
             Ok((size, binary))
         }

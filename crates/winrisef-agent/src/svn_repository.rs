@@ -253,7 +253,7 @@ impl SvnRepository {
     }
 
     pub fn overview(&self) -> anyhow::Result<Value> {
-        let status = self.status()?;
+        let status = self.status().unwrap_or_else(|_| Arc::new(Vec::new()));
         let mixed_revision = status
             .iter()
             .filter_map(|entry| entry.revision)
@@ -297,27 +297,34 @@ impl SvnRepository {
         anyhow::ensure!(target.is_dir(), "selected SVN path is not a directory");
         let mut entries = Vec::new();
         for item in fs::read_dir(target)? {
-            let item = item?;
+            let Ok(item) = item else {
+                continue;
+            };
             let Some(name) = item.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
             if name == ".svn" || name == ".git" {
                 continue;
             }
-            let metadata = fs::symlink_metadata(item.path())?;
-            let kind = if metadata.file_type().is_symlink() {
+            let Ok(file_type) = item.file_type() else {
+                continue;
+            };
+            let kind = if file_type.is_symlink() {
                 RepositoryEntryKind::Symlink
-            } else if metadata.is_dir() {
+            } else if file_type.is_dir() {
                 RepositoryEntryKind::Directory
             } else {
                 RepositoryEntryKind::File
             };
             let path = join_repository_path(&parent, &name);
+            let size = (kind == RepositoryEntryKind::File)
+                .then(|| item.metadata().ok().map(|metadata| metadata.len()))
+                .flatten();
             entries.push(RepositoryTreeEntry {
                 name,
                 path: path.clone(),
                 kind,
-                size: (kind == RepositoryEntryKind::File).then_some(metadata.len()),
+                size,
                 is_binary: kind == RepositoryEntryKind::File && is_binary_path(&path),
             });
         }
@@ -454,7 +461,7 @@ impl SvnRepository {
             SvnRevision::Number(revision) => Some(revision),
             SvnRevision::Working => None,
         };
-        let status_entries = new_is_working.then(|| self.status()).transpose()?;
+        let status_entries = new_is_working.then(|| self.status().ok()).flatten();
         let statuses = status_entries
             .as_deref()
             .map(|entries| {
