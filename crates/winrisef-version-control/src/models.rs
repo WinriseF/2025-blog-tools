@@ -51,6 +51,22 @@ pub enum GitRefKind {
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RepositoryBranch {
+    pub id: String,
+    pub name: String,
+    pub kind: RepositoryBranchKind,
+    pub current: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum RepositoryBranchKind {
+    Branch,
+    RemoteBranch,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GraphCommit {
     pub hash: String,
     pub short_hash: String,

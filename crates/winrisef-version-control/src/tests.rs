@@ -90,7 +90,9 @@ fn discovers_subdirectory_and_reads_history_and_worktree_diff() {
     let overview = reader.overview().expect("overview");
     assert_eq!(overview.head_hash.as_deref(), Some(head.as_str()));
     assert!(overview.has_unstaged_changes);
-    let history = reader.history(Some("initial"), 0, 10).expect("history");
+    let history = reader
+        .history(Some("initial"), None, 0, 10)
+        .expect("history");
     assert_eq!(history.len(), 1);
 
     let diff = reader
@@ -107,6 +109,60 @@ fn discovers_subdirectory_and_reads_history_and_worktree_diff() {
         .expect("preview");
     assert_eq!(preview.original, "one\n");
     assert_eq!(preview.modified, "one\ntwo\n");
+}
+
+#[test]
+fn filters_history_to_selected_local_branch_heads() {
+    let fixture = TestRepository::new("branches");
+    Repository::init(&fixture.path).expect("init repository");
+    fixture.write("demo.txt", "base\n");
+    let base = fixture.commit_all("base");
+    {
+        let repository = fixture.repository();
+        let commit = repository
+            .find_commit(git2::Oid::from_str(&base).expect("base oid"))
+            .expect("base commit");
+        repository
+            .branch("feature", &commit, false)
+            .expect("feature branch");
+    }
+    fixture.write("demo.txt", "main\n");
+    fixture.commit_all("main");
+
+    let reader = RepositoryReader::discover(&fixture.path).expect("discover");
+    let branches = reader.branches().expect("branches");
+    let feature = branches
+        .iter()
+        .find(|branch| branch.name == "feature")
+        .expect("feature");
+    let refs = vec![feature.id.clone()];
+    let history = reader
+        .history(None, Some(&refs), 0, 10)
+        .expect("filtered history");
+
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].hash, base);
+    assert!(
+        history[0]
+            .refs
+            .iter()
+            .any(|reference| reference.name == "feature")
+    );
+}
+
+#[test]
+fn reads_bounded_repository_images_without_text_decoding() {
+    let fixture = TestRepository::new("image");
+    Repository::init(&fixture.path).expect("init repository");
+    let bytes = [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46];
+    fixture.write("preview.jpg", bytes);
+    fixture.commit_all("image");
+
+    let reader = RepositoryReader::discover(&fixture.path).expect("discover");
+    assert_eq!(
+        reader.repository_image("preview.jpg").expect("image"),
+        bytes
+    );
 }
 
 #[test]

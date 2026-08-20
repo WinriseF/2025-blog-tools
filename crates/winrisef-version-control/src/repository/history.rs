@@ -2,13 +2,14 @@ use std::collections::{HashMap, HashSet};
 
 use git2::{Oid, Reference, Repository, Sort};
 
-use crate::{GitRef, GitRefKind, GraphCommit, VcsError};
+use crate::{GitRef, GitRefKind, GraphCommit, RepositoryBranch, RepositoryBranchKind, VcsError};
 
 use super::short_hash;
 
 pub(super) fn read_history(
     repository: &Repository,
     query: Option<&str>,
+    branch_refs: Option<&[String]>,
     skip: usize,
     limit: usize,
 ) -> Result<Vec<GraphCommit>, VcsError> {
@@ -20,13 +21,17 @@ pub(super) fn read_history(
     let mut refs_by_oid: HashMap<Oid, Vec<GitRef>> = HashMap::new();
     let mut roots = HashSet::new();
     let mut live_branch_names = HashSet::new();
+    let selected_refs = branch_refs
+        .filter(|refs| !refs.is_empty())
+        .map(|refs| refs.iter().map(String::as_str).collect::<HashSet<_>>());
 
     if let Ok(head) = repository.head()
         && let Some(oid) = reference_commit_oid(&head)
     {
         let name = head.shorthand().unwrap_or("HEAD").to_owned();
-        roots.insert(oid);
-        live_branch_names.insert(name.clone());
+        if selected_refs.is_none() {
+            roots.insert(oid);
+        }
         add_ref(
             &mut refs_by_oid,
             oid,
@@ -42,8 +47,9 @@ pub(super) fn read_history(
             let Some(oid) = reference_commit_oid(&reference) else {
                 continue;
             };
+            let id = reference.name().unwrap_or_default();
             let name = reference.shorthand().unwrap_or_default().to_owned();
-            if name.is_empty() {
+            if id.is_empty() || name.is_empty() {
                 continue;
             }
             let kind = if reference.is_remote() {
@@ -58,26 +64,33 @@ pub(super) fn read_history(
             if kind == GitRefKind::Branch {
                 live_branch_names.insert(name.clone());
             }
-            roots.insert(oid);
+            if selected_refs.as_ref().is_none_or(|selected| {
+                matches!(kind, GitRefKind::Branch | GitRefKind::RemoteBranch)
+                    && selected.contains(id)
+            }) {
+                roots.insert(oid);
+            }
             add_ref(&mut refs_by_oid, oid, GitRef { name, kind });
         }
     }
 
-    let mut stash_repository = Repository::open(repository.path())?;
-    let _ = stash_repository.stash_foreach(|index, _, oid| {
-        roots.insert(*oid);
-        add_ref(
-            &mut refs_by_oid,
-            *oid,
-            GitRef {
-                name: format!("stash@{{{index}}}"),
-                kind: GitRefKind::Stash,
-            },
-        );
-        true
-    });
+    if selected_refs.is_none() {
+        let mut stash_repository = Repository::open(repository.path())?;
+        let _ = stash_repository.stash_foreach(|index, _, oid| {
+            roots.insert(*oid);
+            add_ref(
+                &mut refs_by_oid,
+                *oid,
+                GitRef {
+                    name: format!("stash@{{{index}}}"),
+                    kind: GitRefKind::Stash,
+                },
+            );
+            true
+        });
 
-    add_deleted_branch_hints(repository, &live_branch_names, &mut roots, &mut refs_by_oid);
+        add_deleted_branch_hints(repository, &live_branch_names, &mut roots, &mut refs_by_oid);
+    }
 
     if roots.is_empty() {
         return Ok(Vec::new());
@@ -133,6 +146,44 @@ pub(super) fn read_history(
         }
     }
     Ok(result)
+}
+
+pub(super) fn list_branches(
+    repository: &Repository,
+    current_branch: Option<&str>,
+) -> Result<Vec<RepositoryBranch>, VcsError> {
+    let references = repository.references()?;
+    let mut branches = references
+        .flatten()
+        .filter_map(|reference| {
+            let kind = if reference.is_remote() {
+                RepositoryBranchKind::RemoteBranch
+            } else if reference.is_branch() {
+                RepositoryBranchKind::Branch
+            } else {
+                return None;
+            };
+            let id = reference.name()?.to_owned();
+            let name = reference.shorthand()?.to_owned();
+            if reference.symbolic_target().is_some() {
+                return None;
+            }
+            reference_commit_oid(&reference)?;
+            Some(RepositoryBranch {
+                id,
+                current: kind == RepositoryBranchKind::Branch
+                    && current_branch == Some(name.as_str()),
+                name,
+                kind,
+            })
+        })
+        .collect::<Vec<_>>();
+    branches.sort_by(|left, right| {
+        branch_priority(left.kind)
+            .cmp(&branch_priority(right.kind))
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    Ok(branches)
 }
 
 fn truncate_text(value: &str, max_chars: usize) -> String {
@@ -209,6 +260,13 @@ fn ref_priority(kind: GitRefKind) -> u8 {
         GitRefKind::Tag => 3,
         GitRefKind::Stash => 4,
         GitRefKind::RemoteBranch => 5,
+    }
+}
+
+fn branch_priority(kind: RepositoryBranchKind) -> u8 {
+    match kind {
+        RepositoryBranchKind::Branch => 0,
+        RepositoryBranchKind::RemoteBranch => 1,
     }
 }
 

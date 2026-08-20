@@ -9,19 +9,41 @@ use crate::version_control_bridge::BridgeInput;
 
 const MAX_FRAME_BYTES: usize = 64 * 1024;
 
+pub(super) struct ImagePreview {
+    pub bytes: Vec<u8>,
+    pub content_type: &'static str,
+}
+
+pub(super) enum PreviewStream {
+    Text(Arc<PreviewContent>),
+    Image(ImagePreview),
+}
+
 pub(super) async fn write_preview_stream(
     session: &Session,
     request_id: u32,
-    content: Arc<PreviewContent>,
+    content: PreviewStream,
 ) -> anyhow::Result<()> {
-    let original = content.original.as_bytes();
-    let modified = content.modified.as_bytes();
+    let (original, modified, content_type, perspective) = match &content {
+        PreviewStream::Text(content) => (
+            content.original.as_bytes(),
+            content.modified.as_bytes(),
+            "text/plain; charset=utf-8",
+            Some(content.perspective),
+        ),
+        PreviewStream::Image(content) => (
+            &[][..],
+            content.bytes.as_slice(),
+            content.content_type,
+            None,
+        ),
+    };
     let metadata = serde_json::to_vec(&serde_json::json!({
         "requestId": request_id,
         "originalBytes": original.len(),
         "modifiedBytes": modified.len(),
-        "contentType": "text/plain; charset=utf-8",
-        "perspective": content.perspective
+        "contentType": content_type,
+        "perspective": perspective
     }))?;
     let mut send = session
         .open_uni()

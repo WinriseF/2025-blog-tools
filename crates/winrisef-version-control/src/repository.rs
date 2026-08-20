@@ -11,9 +11,9 @@ use git2::{BranchType, ErrorCode, ObjectType, Repository, Status, StatusOptions}
 use thiserror::Error;
 
 use crate::{
-    ConflictPerspective, DiffSession, ExportOptions, GraphCommit, PREVIEW_SIDE_LIMIT,
-    PreviewContent, RepositoryEntryKind, RepositoryOverview, RepositoryTreeEntry, RevisionRef,
-    WorkingTreeGroup,
+    ConflictPerspective, DiffSession, ExportOptions, GraphCommit, IMAGE_PREVIEW_LIMIT,
+    PREVIEW_SIDE_LIMIT, PreviewContent, RepositoryEntryKind, RepositoryOverview,
+    RepositoryTreeEntry, RevisionRef, WorkingTreeGroup,
 };
 
 #[derive(Debug, Error)]
@@ -151,13 +151,24 @@ impl RepositoryReader {
         })
     }
 
+    pub fn branches(&self) -> Result<Vec<crate::RepositoryBranch>, VcsError> {
+        let repository = self.open()?;
+        let current_branch = repository
+            .head()
+            .ok()
+            .filter(|reference| reference.is_branch())
+            .and_then(|reference| reference.shorthand().map(str::to_owned));
+        history::list_branches(&repository, current_branch.as_deref())
+    }
+
     pub fn history(
         &self,
         query: Option<&str>,
+        branch_refs: Option<&[String]>,
         skip: usize,
         limit: usize,
     ) -> Result<Vec<GraphCommit>, VcsError> {
-        history::read_history(&self.open()?, query, skip, limit)
+        history::read_history(&self.open()?, query, branch_refs, skip, limit)
     }
 
     pub fn directory(&self, relative: &str) -> Result<Vec<RepositoryTreeEntry>, VcsError> {
@@ -179,6 +190,14 @@ impl RepositoryReader {
             modified,
             perspective: ConflictPerspective::HeadToWorking,
         })
+    }
+
+    pub fn repository_image(&self, relative: &str) -> Result<Vec<u8>, VcsError> {
+        let parts = repository_parts(relative)?;
+        match self.workdir.as_deref() {
+            Some(workdir) => filesystem_bytes(workdir, &parts, IMAGE_PREVIEW_LIMIT),
+            None => bare_bytes(&self.open()?, &parts, IMAGE_PREVIEW_LIMIT),
+        }
     }
 
     pub fn create_diff(
@@ -307,6 +326,10 @@ fn filesystem_directory(
 }
 
 fn filesystem_file(root: &Path, parts: &[String]) -> Result<String, VcsError> {
+    decode_file(filesystem_bytes(root, parts, PREVIEW_SIDE_LIMIT)?)
+}
+
+fn filesystem_bytes(root: &Path, parts: &[String], limit: usize) -> Result<Vec<u8>, VcsError> {
     if parts.is_empty() {
         return Err(VcsError::InvalidRepositoryPath);
     }
@@ -315,14 +338,17 @@ fn filesystem_file(root: &Path, parts: &[String]) -> Result<String, VcsError> {
     if !metadata.is_file() {
         return Err(VcsError::InvalidRepositoryPath);
     }
-    if metadata.len() > PREVIEW_SIDE_LIMIT as u64 {
+    if metadata.len() > limit as u64 {
         return Err(VcsError::FileTooLarge);
     }
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
     File::open(target)?
-        .take(PREVIEW_SIDE_LIMIT as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)?;
-    decode_file(bytes)
+    if bytes.len() > limit {
+        return Err(VcsError::FileTooLarge);
+    }
+    Ok(bytes)
 }
 
 fn head_tree(repository: &Repository) -> Result<Option<git2::Tree<'_>>, VcsError> {
@@ -383,6 +409,14 @@ fn bare_directory(
 }
 
 fn bare_file(repository: &Repository, parts: &[String]) -> Result<String, VcsError> {
+    decode_file(bare_bytes(repository, parts, PREVIEW_SIDE_LIMIT)?)
+}
+
+fn bare_bytes(
+    repository: &Repository,
+    parts: &[String],
+    limit: usize,
+) -> Result<Vec<u8>, VcsError> {
     if parts.is_empty() {
         return Err(VcsError::InvalidRepositoryPath);
     }
@@ -407,7 +441,11 @@ fn bare_file(repository: &Repository, parts: &[String]) -> Result<String, VcsErr
     if git_entry_kind(entry.filemode(), entry.kind()) != RepositoryEntryKind::File {
         return Err(VcsError::InvalidRepositoryPath);
     }
-    decode_file(repository.find_blob(entry.id())?.content().to_vec())
+    let blob = repository.find_blob(entry.id())?;
+    if blob.size() > limit {
+        return Err(VcsError::FileTooLarge);
+    }
+    Ok(blob.content().to_vec())
 }
 
 fn decode_file(bytes: Vec<u8>) -> Result<String, VcsError> {

@@ -10,8 +10,8 @@ use anyhow::Context;
 use serde::Serialize;
 use serde_json::{Value, json};
 use winrisef_version_control::{
-    ConflictPerspective, PreviewContent, RepositoryEntryKind, RepositoryTreeEntry, RevisionRef,
-    WorkingTreeGroup,
+    ConflictPerspective, IMAGE_PREVIEW_LIMIT, PreviewContent, RepositoryEntryKind,
+    RepositoryTreeEntry, RevisionRef, WorkingTreeGroup,
 };
 
 use crate::svn_cli::{SvnCli, SvnDiffSummaryEntry, SvnError, SvnRepositoryInfo, SvnStatusEntry};
@@ -280,7 +280,7 @@ impl SvnRepository {
             "hasUntrackedFiles": has_untracked,
             "conflictedCount": conflicted_count,
             "stashCount": 0,
-            "capabilities": { "canExport": false, "supportsStaging": false, "supportsHistory": true },
+            "capabilities": { "canExport": false, "supportsStaging": false, "supportsHistory": true, "supportsImagePreview": true },
             "svn": {
                 "relativeUrl": self.info.relative_url,
                 "workingRevision": self.info.working_revision,
@@ -353,6 +353,26 @@ impl SvnRepository {
             modified,
             perspective: ConflictPerspective::HeadToWorking,
         }))
+    }
+
+    pub fn repository_image(&self, relative: &str) -> anyhow::Result<Vec<u8>> {
+        let (target, normalized) = checked_repository_path(&self.info.root_path, relative)?;
+        anyhow::ensure!(!normalized.is_empty(), "selected SVN path is invalid");
+        let metadata = fs::symlink_metadata(&target)?;
+        anyhow::ensure!(metadata.is_file(), "selected SVN path is not a file");
+        anyhow::ensure!(
+            metadata.len() <= IMAGE_PREVIEW_LIMIT as u64,
+            "selected SVN image is too large"
+        );
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        fs::File::open(target)?
+            .take(IMAGE_PREVIEW_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        anyhow::ensure!(
+            bytes.len() <= IMAGE_PREVIEW_LIMIT,
+            "selected SVN image is too large"
+        );
+        Ok(bytes)
     }
 
     pub fn connect_history(&mut self) -> anyhow::Result<Value> {

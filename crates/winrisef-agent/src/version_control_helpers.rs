@@ -1,5 +1,5 @@
-use serde_json::{Value, json};
 use crate::version_control_bridge::{DiffState, RepositoryBackend};
+use serde_json::{Value, json};
 
 pub(super) fn candidate_json(id: &str, backend: &RepositoryBackend) -> Value {
     match backend {
@@ -24,7 +24,16 @@ pub(super) fn backend_overview(backend: &RepositoryBackend) -> anyhow::Result<Va
     };
     if let Some(object) = overview.as_object_mut() {
         object.insert("repositoryKind".to_owned(), Value::String("git".to_owned()));
-        object.insert("capabilities".to_owned(), json!({ "canExport": true, "supportsStaging": true, "supportsHistory": true }));
+        object.insert(
+            "capabilities".to_owned(),
+            json!({
+                "canExport": true,
+                "supportsStaging": true,
+                "supportsHistory": true,
+                "supportsImagePreview": true,
+                "supportsBranchFilter": true
+            }),
+        );
     }
     Ok(overview)
 }
