@@ -1,5 +1,8 @@
 # WinriseF Toolbox Agent
 
+[下载 Windows x64 便携版 v0.1.2](https://github.com/WinriseF/2025-blog-tools/releases/download/v0.1.2/WinriseF-Toolbox-Agent.exe) · [更新日志](CHANGELOG.md)
+
+
 `winrisef-agent` 是与 `2025-blog-public` 协同工作的 Windows 便携本机组件。它不提供网页、WebView、桌面主窗口或独立聊天界面；所有产品 UI 都在网页仓库。
 
 ## 永久产品边界
@@ -12,7 +15,7 @@
 - 局域网互传的目标是让安装端原生文件 I/O 与远端纯网页之间获得高持续吞吐；聊天、配对与回退始终由网页 WebRTC 负责。
 - `/toolbox/version-control` 是与传输隔离的 Git/SVN 只读工作台；Git 使用 vendored libgit2，SVN 使用受控系统 `svn.exe`。
 
-当前架构和开发规则见 [agent.md](agent.md)。跨端协议契约见 [docs/](docs/)；版本控制 Bridge 契约见 [docs/version-control-v2.md](docs/version-control-v2.md)。
+当前架构和开发规则见 [agent.md](agent.md)。跨端协议契约见 [docs/](docs/)；版本控制 Bridge 契约见 [docs/version-control-v3.md](docs/version-control-v3.md)。
 
 ## 当前实现
 
@@ -21,7 +24,7 @@
 - `winrisef-core`：协议、extent 覆盖检查和有界 buffer pool；
 - `winrisef-agent`：Windows 协议注册、启动回调、P-256 临时证书、Origin/token 鉴权、Local Bridge V3、文件选择/保存、LNA HTTP、WebTransport 和本机 positional I/O；
 - Native File V1：全局单个 native transfer、`.part`、sync、原子完成与取消清理；大于等于 64MiB 的普通文件可走原生数据面；
-- Version Control Bridge V2：Git/SVN 工作副本识别、仓库文件树、当前源码预览、历史、Diff、文本预览，以及 Git Diff 的显式导出；
+- Version Control Bridge V3：Git/SVN 工作副本识别、仓库文件树、当前源码预览、历史、Diff、文本预览，以及供浏览器导出的 Git 文本与补丁；
 - memory benchmark 仍保留，作为 LNA HTTP 与 WebTransport 数据面性能诊断工具，不是功能完成状态的替代品。
 
 正式 TypeScript adapter 位于：

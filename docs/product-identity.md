@@ -15,10 +15,10 @@ Agent 是 Toolbox 与电脑之间的便携本机能力接口。当前提供局�
 
 ## 发布版本
 
-当前发布版本为 **v0.1.0-beta.1**。
+当前发布版本为 **v0.1.2**。
 
-- Cargo package version：`0.1.0-beta.1`
-- Windows fixed file/product version：`0.1.0.1`
-- Windows display version：`0.1.0 Beta 1`
+- Cargo package version：`0.1.2`
+- Windows fixed file/product version：`0.1.2.0`
+- Windows display version：`0.1.2`
 
 发布版本与通信协议版本独立维护：LAN Session 为 V12、Local Bridge 为 V3、Native File 为 V1、测速协议为 V3。协议不兼容时只提升相应协议 major，不以 EXE 的显示版本推断兼容性。

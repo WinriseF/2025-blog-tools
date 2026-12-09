@@ -16,6 +16,7 @@ pub(super) struct ImagePreview {
 
 pub(super) enum PreviewStream {
     Text(Arc<PreviewContent>),
+    Patch(Arc<PreviewContent>),
     Image(ImagePreview),
 }
 
@@ -29,6 +30,12 @@ pub(super) async fn write_preview_stream(
             content.original.as_bytes(),
             content.modified.as_bytes(),
             "text/plain; charset=utf-8",
+            Some(content.perspective),
+        ),
+        PreviewStream::Patch(content) => (
+            content.original.as_bytes(),
+            &[][..],
+            "text/x-diff",
             Some(content.perspective),
         ),
         PreviewStream::Image(content) => (

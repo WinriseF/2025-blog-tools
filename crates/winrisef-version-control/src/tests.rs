@@ -6,8 +6,7 @@ use std::{
 use git2::{IndexAddOption, Repository, Signature};
 
 use crate::{
-    ConflictPerspective, ExportFormat, ExportLayout, ExportOptions, PREVIEW_SIDE_LIMIT,
-    RepositoryReader, RevisionRef, WorkingTreeGroup,
+    ConflictPerspective, PREVIEW_SIDE_LIMIT, RepositoryReader, RevisionRef, WorkingTreeGroup,
 };
 
 struct TestRepository {
@@ -208,48 +207,13 @@ fn separates_staged_unstaged_and_untracked_changes() {
 }
 
 #[test]
-fn marks_preview_limit_and_exports_all_format_layout_pairs() {
+fn marks_preview_limit_for_browser_export() {
     let fixture = TestRepository::new("limits-export");
     Repository::init(&fixture.path).expect("init repository");
     fixture.write("demo.txt", "before\n");
     let head = fixture.commit_all("base");
     fixture.write("demo.txt", "after\n");
     let reader = RepositoryReader::discover(&fixture.path).expect("discover");
-    let diff = reader
-        .create_diff(
-            RevisionRef::Commit { oid: head.clone() },
-            RevisionRef::WorkingTree,
-            WorkingTreeGroup::All,
-        )
-        .expect("diff");
-    let file_id = diff.files().next().expect("diff file").file_id;
-    for format in [
-        ExportFormat::Markdown,
-        ExportFormat::Json,
-        ExportFormat::Xml,
-        ExportFormat::Txt,
-    ] {
-        for layout in [
-            ExportLayout::Split,
-            ExportLayout::Unified,
-            ExportLayout::GitPatch,
-        ] {
-            let mut output = Vec::new();
-            reader
-                .write_export(
-                    &diff,
-                    &ExportOptions {
-                        format,
-                        layout,
-                        selected_file_ids: vec![file_id],
-                    },
-                    &mut output,
-                )
-                .expect("export");
-            assert!(!output.is_empty());
-        }
-    }
-
     fixture.write("demo.txt", vec![b'x'; PREVIEW_SIDE_LIMIT + 1]);
     let large = reader
         .create_diff(
@@ -261,10 +225,12 @@ fn marks_preview_limit_and_exports_all_format_layout_pairs() {
     let large_file = large.files().next().expect("large diff file");
     assert!(large_file.preview_too_large);
     assert!(!large_file.export_too_large);
+    let body = reader.file_sides(&large, large_file.file_id, ConflictPerspective::HeadToWorking).unwrap();
+    assert_eq!(body.modified.len(), PREVIEW_SIDE_LIMIT + 1);
 }
 
 #[test]
-fn generates_native_rename_patch_only_when_exporting() {
+fn generates_native_rename_patch_on_request() {
     let fixture = TestRepository::new("rename-export");
     Repository::init(&fixture.path).expect("init repository");
     fixture.write("before.txt", "same content\n");
@@ -286,23 +252,35 @@ fn generates_native_rename_patch_only_when_exporting() {
     assert_eq!(diff.len(), 1);
     let file = diff.files().next().expect("renamed file");
     assert_eq!(file.status, "Renamed");
-    let file_id = file.file_id;
-
-    let mut output = Vec::new();
-    reader
-        .write_export(
-            &diff,
-            &ExportOptions {
-                format: ExportFormat::Txt,
-                layout: ExportLayout::GitPatch,
-                selected_file_ids: vec![file_id],
-            },
-            &mut output,
-        )
-        .expect("native rename patch");
-    let output = String::from_utf8(output).expect("utf-8 export");
+    let output = reader
+        .patch_preview(&diff, file.file_id, ConflictPerspective::HeadToWorking)
+        .unwrap()
+        .original;
     assert!(output.contains("rename from before.txt"));
     assert!(output.contains("rename to after.txt"));
+}
+
+#[test]
+fn stash_patches_match_both_tracked_and_untracked_records() -> Result<(), Box<dyn std::error::Error>> {
+    let fixture = TestRepository::new("stash-patch");
+    let mut repository = Repository::init(&fixture.path)?;
+    fixture.write("tracked.txt", "before\n");
+    let base = fixture.commit_all("base");
+    fixture.write("tracked.txt", "tracked change\n");
+    fixture.write("new.txt", "new content\n");
+    let author = Signature::now("Fixture", "fixture@example.invalid")?;
+    let oid = repository.stash_save(&author, "both", Some(git2::StashFlags::INCLUDE_UNTRACKED))?;
+    let reader = RepositoryReader::discover(&fixture.path)?;
+    let session = reader.create_diff(
+        RevisionRef::Commit { oid: base }, RevisionRef::Stash { oid: oid.to_string() }, WorkingTreeGroup::All,
+    )?;
+    assert_eq!(session.len(), 2);
+    for (file, (path, addition)) in session.files().zip([("new.txt", "+new content"), ("tracked.txt", "+tracked change")]) {
+        assert_eq!(file.path, path);
+        let patch = reader.patch_preview(&session, file.file_id, ConflictPerspective::HeadToWorking)?;
+        assert!(patch.original.lines().any(|line| line == addition));
+    }
+    Ok(())
 }
 
 #[test]

@@ -1,23 +1,21 @@
-# WinriseF Version Control Bridge V2
+# WinriseF Version Control Bridge V3
 
-Version Control V2 is a local-first, read-mostly protocol exposed by the portable WinriseF Toolbox Agent. It is independent from Transfer Bridge V3. Git never contacts a remote; SVN history contacts its repository only after the explicit native confirmation described below.
+Version Control V3 is a local-first, read-mostly protocol exposed by the portable WinriseF Toolbox Agent. It is independent from Transfer Bridge V3. Git never contacts a remote; SVN history contacts its repository only after the explicit native confirmation described below.
 
 ## Launch and transport
 
 - Launch URI: `winrisef://launch?returnUrl=...&nonce=...&feature=version-control`.
 - Callback fragment marker: `winrisef-version-control=1`.
-- Endpoint: pinned WebTransport on `127.0.0.1` at `/winrisef/version-control/v2`.
+- Endpoint: pinned WebTransport on `127.0.0.1` at `/winrisef/version-control/v3`.
 - The exact browser Origin and one-time 128-bit launch token are required.
 - The control stream uses big-endian `u32 length + JSON`, with a hard 64KiB JSON limit.
 - A second launch while any Agent feature owns the per-user mutex returns `error=agent_busy` through the callback.
 
 ## Control messages
 
-The first message is `hello` with protocol version `2` and the one-time launch token. Supported commands are `select-repository`, `open-repository-candidate`, `connect-history`, `close-repository`, `get-repository-overview`, `refresh-repository`, `get-history-page`, `get-directory-page`, `open-repository-file`, `open-diff`, `get-diff-files-page`, `open-file-preview`, `prepare-export`, `confirm-export`, and `cancel-export`.
+The first message is `hello` with protocol version `3` and the one-time launch token. Supported commands are `select-repository`, `open-repository-candidate`, `connect-history`, `close-repository`, `refresh-repository`, `get-history-page`, `get-branches-page`, `get-directory-page`, `open-repository-file`, `open-repository-image`, `open-diff`, `get-diff-files-page`, and `open-file-preview`.
 
-Every request after hello has a numeric `requestId`. Repository, diff, file, revision, and export references are created or validated by the Agent. The browser cannot submit an absolute filesystem path; repository tree and source requests accept only validated repository-relative paths. SVN accepts `empty` as revision 0, decimal `r<N>` commit IDs, and the working tree only as the right-hand revision; stash, index, malformed IDs, and a left-hand working tree are rejected instead of being reinterpreted. History and file pages are reduced until their serialized response fits the control-frame budget.
-
-`prepare-export` sends file selection as `{ mode: include|exclude, ranges: [[startId, endId], ...] }` with sorted, non-overlapping inclusive ranges. The browser chooses the shorter include/exclude representation, and the Agent expands and validates it against the authorized Diff. This keeps the normal all-files and directory-selection cases within the control-frame budget without accepting arbitrary paths.
+Every request after hello has a numeric `requestId`. Repository, diff, file, and revision references are created or validated by the Agent. The browser cannot submit an absolute filesystem path; repository tree and source requests accept only validated repository-relative paths. SVN accepts `empty` as revision 0, decimal `r<N>` commit IDs, and the working tree only as the right-hand revision; stash, index, malformed IDs, and a left-hand working tree are rejected instead of being reinterpreted. History and file pages are reduced until their serialized response fits the control-frame budget.
 
 ### Repository tree and current source
 
@@ -65,13 +63,13 @@ Every request after hello has a numeric `requestId`. Repository, diff, file, rev
 }
 ```
 
-The control response acknowledges the request with `{ "stream": true, "originalBytes": 0, "modifiedBytes": N }`, followed by the standard Agent-to-browser preview stream. The file content is sent as the `modified` UTF-8 side; the `original` side is empty. Current source reads are limited to 2 MiB, reject NUL/binary content and invalid UTF-8, and do not follow symlinks. Directories, symlinks, entries classified as submodules, missing paths, and oversized files do not produce source content. Use `open-file-preview` for Diff or conflict perspectives.
+The control response acknowledges the request with `{ "stream": true }`, followed by the standard Agent-to-browser preview stream. The file content is sent as the `modified` UTF-8 side; the `original` side is empty. Current source reads are limited to 2 MiB, reject NUL/binary content and invalid UTF-8, and do not follow symlinks. Directories, symlinks, entries classified as submodules, missing paths, and oversized files do not produce source content. Use `open-file-preview` for Diff or conflict perspectives.
 
-Diff sessions keep one bounded metadata record per changed path and the Agent retains at most three sessions. The Agent locates `svn.exe` once per process; `svn info --xml` validates that executable and identifies the selected working copy. A working-copy Diff combines `svn status --xml --verbose` for worktree-only/conflict metadata with `svn diff --summarize` for authoritative A/M/D/property metadata and node kinds, including deleted directories. Historical comparisons use only the summary. Each SVN Diff runs one complete `svn diff --git` and incrementally parses its stdout through a fixed 64KiB read buffer; the Agent never reconstructs the complete command output. Text-hunk counters and binary metadata remain complete, while an individual Patch body retains at most 2MiB and the three-range Patch cache retains at most 32MiB. Malformed byte sequences are replaced only in retained review text, so one non-UTF-8 file cannot fail the whole workspace. Unversioned files receive only an 8KiB NUL-byte probe while Diff metadata is built; their complete body is read only when that file is previewed. `refresh-repository` invalidates worktree-sensitive status, summary, Patch, and source caches. Commit-to-commit comparisons do not read or attach current worktree status. Closing the control session invalidates repository state and cancels any active export.
+Diff sessions keep one bounded metadata record per changed path and the Agent retains at most three sessions. The Agent locates `svn.exe` once per process; `svn info --xml` validates that executable and identifies the selected working copy. A working-copy Diff combines `svn status --xml --verbose` for worktree-only/conflict metadata with `svn diff --summarize` for authoritative A/M/D/property metadata and node kinds, including deleted directories. Historical comparisons use only the summary. Each SVN Diff runs one complete `svn diff --git` and incrementally parses its stdout through a fixed 64KiB read buffer; the Agent never reconstructs the complete command output. Text-hunk counters and binary metadata remain complete, while an individual Patch body retains at most 2MiB and the three-range Patch cache retains at most 32MiB. Malformed byte sequences are replaced only in retained review text, so one non-UTF-8 file cannot fail the whole workspace. Unversioned files receive only an 8KiB NUL-byte probe while Diff metadata is built; their complete body is read only when that file is previewed. `refresh-repository` invalidates worktree-sensitive status, summary, Patch, and source caches. Commit-to-commit comparisons do not read or attach current worktree status. Closing the control session invalidates repository state.
 
 ## Preview stream
 
-`open-file-preview` includes `mode: patch|full`, acknowledges on the control stream, then opens an Agent-to-browser unidirectional stream:
+`open-file-preview` includes `mode: patch|full|sides`, acknowledges on the control stream, then opens an Agent-to-browser unidirectional stream:
 
 ```text
 u32 metadataLength
@@ -86,11 +84,9 @@ Full mode is limited to 2MiB per side. NUL/binary and oversized files do not pro
 
 SVN loads the two historical source sides concurrently on a preview cache miss. Complete source bodies use a repository-scoped LRU cache bounded to 64 entries and 32MiB, keyed by revision and relative path. Immutable revision entries survive a worktree refresh; working-copy entries are removed. Diff sessions keep their smaller rendered-preview cache so reopening the same file does not rebuild strings or start another command.
 
-## Export exception
+## Browser export
 
-Git inspection is read-only. Export is an explicit user-owned filesystem write selected through the native save dialog. `prepare-export` returns only an opaque target ID and whether the target is inside the repository. Inside targets require `allowInsideRepository=true`. The Agent writes a same-directory temporary file, syncs it, atomically replaces the chosen target, and cleans the temporary file on cancellation or failure. SVN advertises export as unavailable until a backend-specific patch/export contract is added. Export completion does not expose the absolute path to the browser.
-
-Native GitPatch export rebuilds the libgit2 Diff once, indexes deltas by path, and emits selected patches one file at a time. A native patch does not require loading both complete source bodies; conflict/fallback patches load them within the normal export limit.
+The browser requests each selected Git file through `open-file-preview`. Use `sides` to read both text sides up to 32 MiB each, or `patch` for a Git patch streamed in the original side with content type `text/x-diff`. The browser formats the report and saves it through its file picker or download mechanism. The Agent only supplies comparison data. SVN continues to support review previews.
 
 ## Limits and exclusions
 

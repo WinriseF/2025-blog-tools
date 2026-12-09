@@ -1,0 +1,30 @@
+name: Build Windows Agent
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test workspace
+        run: cargo test --locked --workspace
+      - name: Build portable x64 executable
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc --bin winrisef-agent
+      - name: Verify executable version
+        shell: pwsh
+        run: |
+          $package = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'winrisef-agent'
+          Copy-Item target/x86_64-pc-windows-msvc/release/winrisef-agent.exe WinriseF-Toolbox-Agent.exe
+          $info = (Get-Item WinriseF-Toolbox-Agent.exe).VersionInfo
+          if ($info.FileVersion -ne $package.version -or $info.ProductVersion -ne $package.version) { throw "Resource version mismatch" }
+          $reported = (.\WinriseF-Toolbox-Agent.exe --version | Out-String).Trim()
+          if ($LASTEXITCODE -ne 0 -or $reported -ne "winrisef-agent $($package.version)") { throw "Unexpected CLI version: $reported" }
+          Get-FileHash WinriseF-Toolbox-Agent.exe -Algorithm SHA256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64-agent
+          path: WinriseF-Toolbox-Agent.exe
+          if-no-files-found: error

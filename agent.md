@@ -6,7 +6,7 @@
 
 关联网页：`E:\Project\PROJECT\2025-blog-public`
 
-产品标识：`WinriseF Toolbox`；Windows 本机组件：`WinriseF Toolbox Agent`；当前发布版本：`v0.1.0-beta.1`。完整命名和版本规则见 [`docs/product-identity.md`](docs/product-identity.md)。
+产品标识：`WinriseF Toolbox`；Windows 本机组件：`WinriseF Toolbox Agent`；当前发布版本：`v0.1.2`。完整命名和版本规则见 [`docs/product-identity.md`](docs/product-identity.md)。
 
 ## 1. 阅读顺序与权威性
 
@@ -482,19 +482,19 @@ unbounded channel
 - `docs/protocol-v3.md`：当前网页与 Agent 的双方向六 connection WebTransport 兼容 memory benchmark 协议契约；
 - `docs/lna-http-v1.md`：Chrome 142+ 默认 LNA HTTP/TCP memory benchmark API 契约；
 - `docs/native-file-v1.md`：LAN V12、Bridge V3、正式 LNA/WT 文件协议和文件生命周期契约；
-- `docs/version-control-v2.md`：Git/SVN 只读 Bridge V2 契约。
+- `docs/version-control-v3.md`：Git/SVN 只读 Bridge V3 契约。
 
 当前实现保留 LNA HTTP/TCP 与六连接 WebTransport memory benchmark，并已实现正式 Native File V1：Bridge V3 系统选取/保存、动态 endpoint snapshot、opaque source、全局单任务、`.part`/sync/原子完成、六 XHR/30MiB LNA 数据面，以及六 connection × 四 lane/64MiB extent 的 WebTransport 回退。正式文件数据面使用 active-transfer 级惰性有界 buffer pool，LNA 的 12 个与 WebTransport 的 24 个 4MiB buffer 都在后续 segment/extent 中原位复用。Windows protocol launch 使用单实例互斥；本机 Bridge 先启动，公网 IPv6 防火墙授权随后异步完成，GUA endpoint 只在授权成功后发布。网页的 WebRTC V12 是控制面；只有 `>=64MiB` 普通文件进入 native，图片、语音、小文件继续 WebRTC。LNA `denied` 不阻止已授权的公网 IPv6 WebTransport；其他路径失败保持 WebRTC 回退。该状态描述不代替当前设备上的人工端到端/吞吐验收。
 
 ## 18. Version Control 本机只读上下文
 
-Agent 支持 `winrisef://launch?...&feature=version-control`。该模式与 transfer 共用单实例互斥，但只绑定 `127.0.0.1` WebTransport 与 `/winrisef/version-control/v2`，不初始化 LAN HTTP、文件传输、地址发现或防火墙授权。重复启动通过回调返回稳定的 `agent_busy`。
+Agent 支持 `winrisef://launch?...&feature=version-control`。该模式与 transfer 共用单实例互斥，但只绑定 `127.0.0.1` WebTransport 与 `/winrisef/version-control/v3`，不初始化 LAN HTTP、文件传输、地址发现或防火墙授权。重复启动通过回调返回稳定的 `agent_busy`。
 
-`crates/winrisef-version-control` 继续作为独立 Git 读取内核，使用仅启用本地能力的 vendored `git2/libgit2`，不启用 SSH/HTTPS/OpenSSL，也不依赖 `git.exe`。SVN 由 Agent 的 `svn_cli`/`svn_repository` 适配器调用系统 `svn.exe`，不读取 `.svn/wc.db`、不经过 shell，并固定 `--non-interactive --no-auth-cache`；Windows 上所有 SVN 子进程统一以 `CREATE_NO_WINDOW` 后台启动。普通命令的 stdout/stderr 并发排空且维持 45 秒超时；全量 `svn diff --git` 改为 64KiB 固定缓冲的增量解析，独立使用 120 秒和 512MiB 处理预算，该预算不会预分配或常驻同等内存。网页只能以 Agent 生成的 repository/diff/file/export ID 调用；仓库根目录由 `rfd` 系统对话框授权，之后的 `get-directory-page` 和 `open-repository-file` 只接受经过校验的仓库相对路径，不接受任意绝对路径。目录结果按控制帧预算分页，当前源码预览走独立单向流并限制为 2MiB。目录同时包含 Git 和 SVN 时，Agent 返回候选 ID，网页必须显式选择后才打开。
+`crates/winrisef-version-control` 继续作为独立 Git 读取内核，使用仅启用本地能力的 vendored `git2/libgit2`，不启用 SSH/HTTPS/OpenSSL，也不依赖 `git.exe`。SVN 由 Agent 的 `svn_cli`/`svn_repository` 适配器调用系统 `svn.exe`，不读取 `.svn/wc.db`、不经过 shell，并固定 `--non-interactive --no-auth-cache`；Windows 上所有 SVN 子进程统一以 `CREATE_NO_WINDOW` 后台启动。普通命令的 stdout/stderr 并发排空且维持 45 秒超时；全量 `svn diff --git` 改为 64KiB 固定缓冲的增量解析，独立使用 120 秒和 512MiB 处理预算，该预算不会预分配或常驻同等内存。网页只能以 Agent 生成的 repository/diff/file ID 调用；仓库根目录由 `rfd` 系统对话框授权，之后的 `get-directory-page` 和 `open-repository-file` 只接受经过校验的仓库相对路径，不接受任意绝对路径。目录结果按控制帧预算分页，当前源码预览走独立单向流并限制为 2MiB。目录同时包含 Git 和 SVN 时，Agent 返回候选 ID，网页必须显式选择后才打开。
 
-只读范围包含历史、HEAD/本地与已有远程引用、标签、stash、HEAD reflog 删除分支提示、工作区与冲突 stage。禁止 checkout/switch、fetch/pull/push、stage、commit、restore/reset 和 stash 写操作。导出是唯一写入例外：系统保存框、仓库内二次确认、同目录临时文件、sync 与原子完成，失败、取消或 Bridge 会话退出时清理临时文件。
+只读范围包含历史、HEAD/本地与已有远程引用、标签、stash、HEAD reflog 删除分支提示、工作区与冲突 stage。禁止 checkout/switch、fetch/pull/push、stage、commit、restore/reset 和 stash 写操作。Git 差异由浏览器统一生成和保存。Agent 仅按文件提供两侧文本或补丁。
 
-Git V2 支持普通仓库、linked worktree、bare 和 gitlink；SVN V2 支持工作副本检测、状态、混合版本提示、显式确认后的线性历史和只读文本差异预览。SVN revision 使用强类型入口：`empty` 映射 r0、commit 必须为十进制 `r<N>`，working tree 只允许位于右侧。工作区 Diff 同时用 status 补充未跟踪/冲突信息、用 summarize 保留删除目录等权威节点类型；每次 Diff 只运行一次全量 `svn diff --git`，流式统计全部文件的行数和二进制元数据，但单文件只保留最多 2MiB Patch，三个 revision range 共享 32MiB Patch 缓存。“仅变更”预览优先命中该缓存；未常驻的文件只在点击时执行一次按路径限定的 `svn diff`，结果进入当前 Diff Session 的预览缓存。完整文件模式才并行读取两侧源码。Patch 与完整源码均宽容替换非 UTF-8 字节；二进制/NUL 文件仍拒绝文本预览。SVN 不提供 staging、远程写操作或导出。完整源码预览每侧 2MiB，Git 导出每侧 32MiB。日志不得记录源码、diff、token 或绝对路径。
+Git 后端支持普通仓库、linked worktree、bare 和 gitlink；SVN 后端支持工作副本检测、状态、混合版本提示、显式确认后的线性历史和只读文本差异预览。SVN revision 使用强类型入口：`empty` 映射 r0、commit 必须为十进制 `r<N>`，working tree 只允许位于右侧。工作区 Diff 同时用 status 补充未跟踪/冲突信息、用 summarize 保留删除目录等权威节点类型；每次 Diff 只运行一次全量 `svn diff --git`，流式统计全部文件的行数和二进制元数据，但单文件只保留最多 2MiB Patch，三个 revision range 共享 32MiB Patch 缓存。“仅变更”预览优先命中该缓存；未常驻的文件只在点击时执行一次按路径限定的 `svn diff`，结果进入当前 Diff Session 的预览缓存。完整文件模式才并行读取两侧源码。Patch 与完整源码均宽容替换非 UTF-8 字节；二进制/NUL 文件仍拒绝文本预览。SVN 不提供 staging、远程写操作或导出。完整源码预览每侧 2MiB，Git 导出每侧 32MiB。日志不得记录源码、diff、token 或绝对路径。
 
 ## 19. Definition of Done
 

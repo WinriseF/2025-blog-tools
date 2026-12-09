@@ -11,9 +11,9 @@ use git2::{BranchType, ErrorCode, ObjectType, Repository, Status, StatusOptions}
 use thiserror::Error;
 
 use crate::{
-    ConflictPerspective, DiffSession, ExportOptions, GraphCommit, IMAGE_PREVIEW_LIMIT,
-    PREVIEW_SIDE_LIMIT, PreviewContent, RepositoryEntryKind, RepositoryOverview,
-    RepositoryTreeEntry, RevisionRef, WorkingTreeGroup,
+    ConflictPerspective, DiffSession, GraphCommit, IMAGE_PREVIEW_LIMIT, PREVIEW_SIDE_LIMIT,
+    PreviewContent, RepositoryEntryKind, RepositoryOverview, RepositoryTreeEntry, RevisionRef,
+    WorkingTreeGroup,
 };
 
 #[derive(Debug, Error)]
@@ -34,12 +34,7 @@ pub enum VcsError {
     FileTooLarge,
     #[error("The selected file is not valid UTF-8 text")]
     InvalidText,
-    #[error("No files were selected for export")]
-    NoFilesSelected,
-    #[error("The selected export contains an unsupported file")]
-    UnsupportedExportFile,
-    #[error("Git data could not be serialized: {0}")]
-    Serialization(#[from] serde_json::Error),
+
 }
 
 #[derive(Clone, Debug)]
@@ -227,22 +222,76 @@ impl RepositoryReader {
             session,
             file_id,
             perspective,
+            PREVIEW_SIDE_LIMIT,
         )
     }
 
-    pub fn write_export(
+    pub fn file_sides(
         &self,
         session: &DiffSession,
-        options: &ExportOptions,
-        writer: impl std::io::Write,
-    ) -> Result<(), VcsError> {
-        crate::export::write_export(
+        file_id: u32,
+        perspective: ConflictPerspective,
+    ) -> Result<PreviewContent, VcsError> {
+        diff::preview(
             &self.open()?,
             self.workdir.as_deref(),
             session,
-            options,
-            writer,
+            file_id,
+            perspective,
+            crate::EXPORT_SIDE_LIMIT,
         )
+    }
+
+    pub fn patch_preview(
+        &self,
+        session: &DiffSession,
+        file_id: u32,
+        perspective: ConflictPerspective,
+    ) -> Result<PreviewContent, VcsError> {
+        let record = session
+            .records
+            .get(file_id as usize)
+            .ok_or(VcsError::MissingDiffFile)?;
+        if record.public.is_binary {
+            return Err(VcsError::BinaryFile);
+        }
+        if record.public.export_too_large {
+            return Err(VcsError::FileTooLarge);
+        }
+        let repository = self.open()?;
+        let native = if record.conflict.is_none() {
+            diff::file_patch(&repository, session, &record.public)?
+        } else {
+            None
+        };
+        let patch = match native {
+            Some(patch) => patch,
+            None => {
+                let sides = self.file_sides(session, file_id, perspective)?;
+                let old_path = record
+                    .public
+                    .old_path
+                    .as_ref()
+                    .unwrap_or(&record.public.path);
+                let mut patch = git2::Patch::from_buffers(
+                    sides.original.as_bytes(),
+                    Some(Path::new(old_path)),
+                    sides.modified.as_bytes(),
+                    Some(Path::new(&record.public.path)),
+                    None,
+                )?;
+                String::from_utf8(patch.to_buf()?.as_ref().to_vec())
+                    .map_err(|_| VcsError::InvalidText)?
+            }
+        };
+        if patch.len() > crate::EXPORT_SIDE_LIMIT {
+            return Err(VcsError::FileTooLarge);
+        }
+        Ok(PreviewContent {
+            original: patch,
+            modified: String::new(),
+            perspective,
+        })
     }
 
     fn open(&self) -> Result<Repository, VcsError> {

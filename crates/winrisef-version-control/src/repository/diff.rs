@@ -42,18 +42,24 @@ pub(super) fn create_diff(
         return conflict_diff(repository, workdir, old_revision, new_revision);
     }
     if let RevisionRef::Stash { oid } = &new_revision {
-        return stash_diff(repository, workdir, old_revision, new_revision.clone(), oid);
+        let mut by_path = HashMap::new();
+        for (diff, side) in stash_diffs(repository, oid, None)? {
+            for record in records_from_diff(repository, workdir, &diff, side)? {
+                by_path.insert(record.public.path.clone(), record);
+            }
+        }
+        return Ok(finish_session(
+            old_revision,
+            new_revision,
+            WorkingTreeGroup::All,
+            by_path.into_values().collect(),
+        ));
     }
 
-    let (diff, new_side) = build_diff(repository, &old_revision, &new_revision, group)?;
-
+    let (diff, new_side) = build_diff(repository, &old_revision, &new_revision, group, None)?;
     let mut records = records_from_diff(repository, workdir, &diff, new_side)?;
-    if group == WorkingTreeGroup::Untracked {
-        records.retain(|record| record.public.groups.contains(&WorkingTreeGroup::Untracked));
-    } else if group == WorkingTreeGroup::Staged {
-        records.retain(|record| record.public.groups.contains(&WorkingTreeGroup::Staged));
-    } else if group == WorkingTreeGroup::Unstaged {
-        records.retain(|record| record.public.groups.contains(&WorkingTreeGroup::Unstaged));
+    if group != WorkingTreeGroup::All {
+        records.retain(|record| record.public.groups.contains(&group));
     }
     Ok(finish_session(old_revision, new_revision, group, records))
 }
@@ -63,17 +69,23 @@ fn build_diff<'repo>(
     old_revision: &RevisionRef,
     new_revision: &RevisionRef,
     group: WorkingTreeGroup,
+    file: Option<&DiffFile>,
 ) -> Result<(Diff<'repo>, NewSide), VcsError> {
-    let recursive = matches!(new_revision, RevisionRef::WorkingTree);
-    match build_diff_once(repository, old_revision, new_revision, group, recursive) {
-        Ok(result) => Ok(result),
-        Err(first_error) if recursive => {
-            match build_diff_once(repository, old_revision, new_revision, group, false) {
-                Ok(result) => Ok(result),
-                Err(_) => Err(first_error),
-            }
-        }
-        Err(error) => Err(error),
+    let compare = |recursive| {
+        build_diff_once(
+            repository,
+            old_revision,
+            new_revision,
+            group,
+            file,
+            recursive,
+        )
+    };
+    if matches!(new_revision, RevisionRef::WorkingTree) {
+        // Some working trees cannot enumerate untracked directories recursively.
+        compare(true).or_else(|original_error| compare(false).map_err(|_| original_error))
+    } else {
+        compare(false)
     }
 }
 
@@ -82,9 +94,16 @@ fn build_diff_once<'repo>(
     old_revision: &RevisionRef,
     new_revision: &RevisionRef,
     group: WorkingTreeGroup,
+    file: Option<&DiffFile>,
     recurse_untracked_dirs: bool,
 ) -> Result<(Diff<'repo>, NewSide), VcsError> {
     let mut options = diff_options(recurse_untracked_dirs);
+    if let Some(file) = file {
+        options.disable_pathspec_match(true).pathspec(&file.path);
+        if let Some(old_path) = &file.old_path {
+            options.pathspec(old_path);
+        }
+    }
     let (mut diff, new_side) = match (old_revision, new_revision, group) {
         (_, RevisionRef::WorkingTree, WorkingTreeGroup::Unstaged) => (
             repository.diff_index_to_workdir(None, Some(&mut options))?,
@@ -421,6 +440,7 @@ pub(super) fn preview(
     session: &DiffSession,
     file_id: u32,
     perspective: ConflictPerspective,
+    limit: usize,
 ) -> Result<PreviewContent, VcsError> {
     let record = session
         .records
@@ -430,7 +450,9 @@ pub(super) fn preview(
     if record.public.is_binary {
         return Err(VcsError::BinaryFile);
     }
-    if record.public.preview_too_large {
+    if record.public.export_too_large
+        || (limit == PREVIEW_SIDE_LIMIT && record.public.preview_too_large)
+    {
         return Err(VcsError::FileTooLarge);
     }
     let (original, modified) = if let Some(conflict) = &record.conflict {
@@ -444,8 +466,8 @@ pub(super) fn preview(
         (&record.original, &record.modified)
     };
     Ok(PreviewContent {
-        original: load_text(repository, workdir, original, PREVIEW_SIDE_LIMIT)?,
-        modified: load_text(repository, workdir, modified, PREVIEW_SIDE_LIMIT)?,
+        original: load_text(repository, workdir, original, limit)?,
+        modified: load_text(repository, workdir, modified, limit)?,
         perspective,
     })
 }
@@ -567,78 +589,38 @@ fn conflict_diff(
     ))
 }
 
-pub(crate) struct NativePatchSet<'repo> {
-    diffs: Vec<Diff<'repo>>,
-    locations: HashMap<String, (usize, usize)>,
-}
-
-impl NativePatchSet<'_> {
-    pub(crate) fn patch_for(&self, record: &DiffRecord) -> Result<Option<String>, VcsError> {
-        let Some(&(diff_index, delta_index)) = self.locations.get(&record.public.path) else {
-            return Ok(None);
-        };
-        let Some(mut patch) = git2::Patch::from_diff(&self.diffs[diff_index], delta_index)? else {
-            return Ok(None);
-        };
-        let bytes = patch.to_buf()?;
-        String::from_utf8(bytes.as_ref().to_vec())
-            .map(Some)
-            .map_err(|_| VcsError::InvalidText)
-    }
-}
-
-pub(crate) fn native_patches<'repo>(
-    repository: &'repo Repository,
+pub(crate) fn file_patch(
+    repository: &Repository,
     session: &DiffSession,
-) -> Result<NativePatchSet<'repo>, VcsError> {
-    let mut diffs = Vec::new();
-    if let RevisionRef::Stash { oid } = &session.new_revision {
-        let stash_oid = Oid::from_str(oid).map_err(|_| VcsError::InvalidRevision)?;
-        let stash = repository.find_commit(stash_oid)?;
-        if stash.parent_count() > 2 {
-            let untracked = RevisionRef::Commit {
-                oid: stash.parent_id(2)?.to_string(),
-            };
-            diffs.push(
-                build_diff(
-                    repository,
-                    &RevisionRef::Empty,
-                    &untracked,
-                    WorkingTreeGroup::All,
-                )?
-                .0,
-            );
-        }
-        let base = RevisionRef::Commit {
-            oid: stash.parent_id(0)?.to_string(),
-        };
-        let tracked = RevisionRef::Commit {
-            oid: stash_oid.to_string(),
-        };
-        diffs.push(build_diff(repository, &base, &tracked, WorkingTreeGroup::All)?.0);
-    } else if session.group != WorkingTreeGroup::Conflicted {
-        diffs.push(
-            build_diff(
-                repository,
-                &session.old_revision,
-                &session.new_revision,
-                session.group,
-            )?
-            .0,
-        );
-    }
-
-    let mut locations = HashMap::new();
-    for (diff_index, diff) in diffs.iter().enumerate() {
-        for (delta_index, delta) in diff.deltas().enumerate() {
-            if let Some(path) = delta.new_file().path().or_else(|| delta.old_file().path()) {
-                locations
-                    .entry(path.to_string_lossy().into_owned())
-                    .or_insert((diff_index, delta_index));
+    file: &DiffFile,
+) -> Result<Option<String>, VcsError> {
+    let diffs = if let RevisionRef::Stash { oid } = &session.new_revision {
+        stash_diffs(repository, oid, Some(file))?
+    } else {
+        vec![build_diff(
+            repository,
+            &session.old_revision,
+            &session.new_revision,
+            session.group,
+            Some(file),
+        )?]
+    };
+    // Match create_diff: an untracked stash entry wins when both parents name the same path.
+    for (diff, _) in diffs.into_iter().rev() {
+        for (index, delta) in diff.deltas().enumerate() {
+            if delta.new_file().path().or_else(|| delta.old_file().path())
+                != Some(Path::new(&file.path))
+            {
+                continue;
+            }
+            if let Some(mut patch) = git2::Patch::from_diff(&diff, index)? {
+                return String::from_utf8(patch.to_buf()?.as_ref().to_vec())
+                    .map(Some)
+                    .map_err(|_| VcsError::InvalidText);
             }
         }
     }
-    Ok(NativePatchSet { diffs, locations })
+    Ok(None)
 }
 
 fn index_entry_source(entry: Option<&git2::IndexEntry>) -> ContentSource {
@@ -658,52 +640,20 @@ fn head_source(repository: &Repository, path: &str) -> ContentSource {
         .unwrap_or(ContentSource::Empty)
 }
 
-fn stash_diff(
-    repository: &Repository,
-    workdir: Option<&Path>,
-    old_revision: RevisionRef,
-    new_revision: RevisionRef,
-    stash_oid: &str,
-) -> Result<DiffSession, VcsError> {
-    let stash_oid = Oid::from_str(stash_oid).map_err(|_| VcsError::InvalidRevision)?;
-    let stash = repository.find_commit(stash_oid)?;
-    let base = stash.parent_id(0)?;
-    let mut tracked = create_diff(
-        repository,
-        workdir,
-        RevisionRef::Commit {
-            oid: base.to_string(),
-        },
-        RevisionRef::Commit {
-            oid: stash_oid.to_string(),
-        },
-        WorkingTreeGroup::All,
-    )?
-    .records;
+fn stash_diffs<'repo>(
+    repository: &'repo Repository,
+    oid: &str,
+    file: Option<&DiffFile>,
+) -> Result<Vec<(Diff<'repo>, NewSide)>, VcsError> {
+    let stash =
+        repository.find_commit(Oid::from_str(oid).map_err(|_| VcsError::InvalidRevision)?)?;
+    let commit = |id: Oid| RevisionRef::Commit {
+        oid: id.to_string(),
+    };
+    let compare = |old, new| build_diff(repository, &old, &new, WorkingTreeGroup::All, file);
+    let mut diffs = vec![compare(commit(stash.parent_id(0)?), commit(stash.id()))?];
     if stash.parent_count() > 2 {
-        let untracked_oid = stash.parent_id(2)?;
-        let untracked = create_diff(
-            repository,
-            workdir,
-            RevisionRef::Empty,
-            RevisionRef::Commit {
-                oid: untracked_oid.to_string(),
-            },
-            WorkingTreeGroup::All,
-        )?;
-        let mut by_path = tracked
-            .drain(..)
-            .map(|record| (record.public.path.clone(), record))
-            .collect::<HashMap<_, _>>();
-        for record in untracked.records {
-            by_path.insert(record.public.path.clone(), record);
-        }
-        tracked = by_path.into_values().collect();
+        diffs.push(compare(RevisionRef::Empty, commit(stash.parent_id(2)?))?);
     }
-    Ok(finish_session(
-        old_revision,
-        new_revision,
-        WorkingTreeGroup::All,
-        tracked,
-    ))
+    Ok(diffs)
 }

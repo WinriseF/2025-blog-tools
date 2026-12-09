@@ -1,22 +1,15 @@
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    fs::{self, File},
-    io::{BufWriter, Write},
-    path::{Path, PathBuf},
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::Context;
 use serde_json::Value;
-use tokio::sync::broadcast;
 use web_transport_quinn::Session;
 use winrisef_version_control::{
-    ConflictPerspective, DiffSession, ExportFormat, ExportLayout, ExportOptions, RepositoryBranch,
-    RepositoryReader, RevisionRef, WorkingTreeGroup,
+    ConflictPerspective, DiffSession, RepositoryBranch, RepositoryReader, RevisionRef,
+    WorkingTreeGroup,
 };
 
 use crate::auth::{TicketAuthority, parse_hex};
@@ -28,16 +21,14 @@ use crate::version_control_io::{
     ImagePreview, PreviewStream, read_frame, write_frame, write_preview_stream,
 };
 
-mod file_selection;
 mod pagination;
 mod protocol;
 
-use file_selection::FileSelection;
 use pagination::bounded_page;
 pub(crate) use protocol::BridgeInput;
-use protocol::{BridgeOutput, ExportEvent, PreviewMode};
+use protocol::{BridgeOutput, PreviewMode};
 
-const VERSION: u16 = 2;
+const VERSION: u16 = 3;
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_HISTORY_PAGE: usize = 64;
 const MAX_BRANCH_PAGE: usize = 128;
@@ -62,44 +53,21 @@ pub(crate) enum DiffState {
     Svn(Arc<SvnDiffSession>),
 }
 
-struct PendingExport {
-    id: String,
-    repository_id: String,
-    diff: Arc<DiffSession>,
-    path: PathBuf,
-    inside_repository: bool,
-    options: ExportOptions,
-}
-
-struct ActiveExport {
-    id: String,
-    cancelled: Arc<AtomicBool>,
-}
-
 #[derive(Default)]
 struct ManagerState {
     repository: Option<RepositoryState>,
     candidates: HashMap<String, RepositoryBackend>,
-    pending_exports: HashMap<String, PendingExport>,
-    active_export: Option<ActiveExport>,
 }
 
 pub struct VersionControlManager {
     state: Mutex<ManagerState>,
-    events: broadcast::Sender<ExportEvent>,
 }
 
 impl VersionControlManager {
     pub fn new() -> Self {
-        let (events, _) = broadcast::channel(16);
         Self {
             state: Mutex::new(ManagerState::default()),
-            events,
         }
-    }
-
-    fn subscribe(&self) -> broadcast::Receiver<ExportEvent> {
-        self.events.subscribe()
     }
 
     fn select_repository(&self) -> anyhow::Result<Value> {
@@ -147,7 +115,6 @@ impl VersionControlManager {
     ) -> anyhow::Result<Value> {
         let overview = backend_overview(&backend)?;
         let id = random_id()?;
-        cancel_active_export(state);
         state.candidates.clear();
         state.repository = Some(RepositoryState {
             id: id.clone(),
@@ -156,17 +123,14 @@ impl VersionControlManager {
             diffs: HashMap::new(),
             diff_order: VecDeque::new(),
         });
-        state.pending_exports.clear();
         Ok(serde_json::json!({ "cancelled": false, "repositoryId": id, "overview": overview }))
     }
 
     fn close_repository(&self, repository_id: &str) -> anyhow::Result<Value> {
         let mut state = self.lock()?;
         self.ensure_repository(&state, repository_id)?;
-        cancel_active_export(&mut state);
         state.repository = None;
         state.candidates.clear();
-        state.pending_exports.clear();
         Ok(serde_json::json!({ "closed": true }))
     }
 
@@ -377,160 +341,27 @@ impl VersionControlManager {
             .context("diff session is no longer available")?;
         match (&repository.backend, diff) {
             (RepositoryBackend::Git(reader), DiffState::Git(diff)) => {
-                Ok(Arc::new(reader.preview(diff, file_id, perspective)?))
+                let content = match mode {
+                    PreviewMode::Full => reader.preview(diff, file_id, perspective)?,
+                    PreviewMode::Sides => reader.file_sides(diff, file_id, perspective)?,
+                    PreviewMode::Patch => reader.patch_preview(diff, file_id, perspective)?,
+                };
+                Ok(Arc::new(content))
             }
             (RepositoryBackend::Svn(repository), DiffState::Svn(diff)) => match mode {
-                PreviewMode::Full => Ok(repository.preview(diff, file_id, perspective)?),
+                PreviewMode::Sides | PreviewMode::Full => {
+                    Ok(repository.preview(diff, file_id, perspective)?)
+                }
                 PreviewMode::Patch => Ok(repository.patch_preview(diff, file_id)?),
             },
             _ => anyhow::bail!("repository backend and diff do not match"),
         }
     }
 
-    fn prepare_export(
-        &self,
-        repository_id: &str,
-        diff_id: &str,
-        format: ExportFormat,
-        layout: ExportLayout,
-        file_selection: FileSelection,
-    ) -> anyhow::Result<Value> {
-        let mut state = self.lock()?;
-        let repository = self.ensure_repository(&state, repository_id)?;
-        let RepositoryBackend::Git(reader) = &repository.backend else {
-            anyhow::bail!("SVN 导出将在下一阶段开放；当前可查看和预览 SVN 差异");
-        };
-        let DiffState::Git(diff) = repository
-            .diffs
-            .get(diff_id)
-            .context("diff session is no longer available")?
-        else {
-            anyhow::bail!("repository backend and diff do not match");
-        };
-        let diff = Arc::clone(diff);
-        let options = ExportOptions {
-            format,
-            layout,
-            selected_file_ids: file_selection.resolve(diff.len())?,
-        };
-        anyhow::ensure!(!options.selected_file_ids.is_empty(), "no files selected");
-        let selected_ids = options
-            .selected_file_ids
-            .iter()
-            .copied()
-            .collect::<HashSet<_>>();
-        anyhow::ensure!(
-            selected_ids.len() == options.selected_file_ids.len(),
-            "selection contains duplicate file ids"
-        );
-        let selectable = diff
-            .files()
-            .filter(|file| selected_ids.contains(&file.file_id))
-            .collect::<Vec<_>>();
-        anyhow::ensure!(
-            selectable.len() == selected_ids.len()
-                && selectable
-                    .iter()
-                    .all(|file| !file.is_binary && !file.export_too_large),
-            "selection contains an unsupported file"
-        );
-        let extension = options.format.extension();
-        let path = crate::native_dialog::save_file(
-            rfd::FileDialog::new()
-                .set_title("导出 Git 对比")
-                .set_file_name(format!("git-diff.{extension}"))
-                .add_filter(extension.to_uppercase(), &[extension]),
-        );
-        let Some(path) = path else {
-            return Ok(serde_json::json!({ "cancelled": true }));
-        };
-        let inside_repository = is_inside(path.as_path(), reader.root_path());
-        let id = random_id()?;
-        state.pending_exports.clear();
-        state.pending_exports.insert(
-            id.clone(),
-            PendingExport {
-                id: id.clone(),
-                repository_id: repository_id.to_owned(),
-                diff,
-                path: path.clone(),
-                inside_repository,
-                options,
-            },
-        );
-        Ok(
-            serde_json::json!({ "cancelled": false, "exportTargetId": id, "insideRepository": inside_repository }),
-        )
-    }
-
-    fn begin_export(&self, target_id: &str, allow_inside: bool) -> anyhow::Result<ExportJob> {
-        let mut state = self.lock()?;
-        anyhow::ensure!(
-            state.active_export.is_none(),
-            "another export is already running"
-        );
-        let pending = state
-            .pending_exports
-            .remove(target_id)
-            .context("export target is no longer available")?;
-        anyhow::ensure!(
-            !pending.inside_repository || allow_inside,
-            "export inside the repository requires confirmation"
-        );
-        let reader = {
-            let repository = self.ensure_repository(&state, &pending.repository_id)?;
-            match &repository.backend {
-                RepositoryBackend::Git(reader) => reader.clone(),
-                RepositoryBackend::Svn(_) => anyhow::bail!("SVN 导出不可用"),
-            }
-        };
-        let cancelled = Arc::new(AtomicBool::new(false));
-        state.active_export = Some(ActiveExport {
-            id: pending.id.clone(),
-            cancelled: Arc::clone(&cancelled),
-        });
-        Ok(ExportJob {
-            target_id: pending.id,
-            reader,
-            diff: pending.diff,
-            path: pending.path,
-            inside_repository: pending.inside_repository,
-            options: pending.options,
-            cancelled,
-        })
-    }
-
-    fn cancel_export(&self, target_id: &str) -> anyhow::Result<Value> {
-        let mut state = self.lock()?;
-        if state.pending_exports.remove(target_id).is_some() {
-            return Ok(serde_json::json!({ "cancelled": true }));
-        }
-        if let Some(active) = &state.active_export
-            && active.id == target_id
-        {
-            active.cancelled.store(true, Ordering::Release);
-            return Ok(serde_json::json!({ "cancelled": true }));
-        }
-        Ok(serde_json::json!({ "cancelled": false }))
-    }
-
-    fn finish_export(&self, target_id: &str) {
-        if let Ok(mut state) = self.state.lock()
-            && state
-                .active_export
-                .as_ref()
-                .is_some_and(|active| active.id == target_id)
-        {
-            state.active_export = None;
-        }
-    }
-
     fn shutdown(&self) {
         if let Ok(mut state) = self.state.lock() {
-            cancel_active_export(&mut state);
             state.repository = None;
             state.candidates.clear();
-            state.pending_exports.clear();
         }
     }
 
@@ -561,28 +392,12 @@ impl VersionControlManager {
     }
 }
 
-fn cancel_active_export(state: &mut ManagerState) {
-    if let Some(active) = &state.active_export {
-        active.cancelled.store(true, Ordering::Release);
-    }
-}
-
 struct SessionGuard(Arc<VersionControlManager>);
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
         self.0.shutdown();
     }
-}
-
-struct ExportJob {
-    target_id: String,
-    reader: RepositoryReader,
-    diff: Arc<DiffSession>,
-    path: PathBuf,
-    inside_repository: bool,
-    options: ExportOptions,
-    cancelled: Arc<AtomicBool>,
 }
 
 pub async fn run_session(
@@ -619,24 +434,25 @@ pub async fn run_session(
     .await?;
     anyhow::ensure!(accepted, "version-control authentication was rejected");
 
-    let mut events = manager.subscribe();
-    loop {
-        tokio::select! {
-            input = read_frame(&mut recv) => {
-                let Some(input) = input? else { break };
-                let (request_id, result, preview) = handle_input(input, Arc::clone(&manager)).await?;
-                let output = match result {
-                    Ok(value) => BridgeOutput::Response { request_id, ok: true, result: Some(value), error: None },
-                    Err(error) => BridgeOutput::Response { request_id, ok: false, result: None, error: Some(error.to_string()) },
-                };
-                write_frame(&mut send, &output).await?;
-                if let Some(content) = preview { write_preview_stream(&session, request_id, content).await?; }
-            }
-            event = events.recv() => match event {
-                Ok(event) => write_frame(&mut send, &event).await?,
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                Err(broadcast::error::RecvError::Closed) => break,
-            }
+    while let Some(input) = read_frame(&mut recv).await? {
+        let (request_id, result, preview) = handle_input(input, Arc::clone(&manager)).await?;
+        let output = match result {
+            Ok(value) => BridgeOutput::Response {
+                request_id,
+                ok: true,
+                result: Some(value),
+                error: None,
+            },
+            Err(error) => BridgeOutput::Response {
+                request_id,
+                ok: false,
+                result: None,
+                error: Some(error.to_string()),
+            },
+        };
+        write_frame(&mut send, &output).await?;
+        if let Some(content) = preview {
+            write_preview_stream(&session, request_id, content).await?;
         }
     }
     session.close(0, b"version-control bridge closed");
@@ -743,35 +559,6 @@ async fn handle_input(
             request_id,
             BlockingTask::Preview(repository_id, diff_id, file_id, perspective, mode),
         ),
-        BridgeInput::PrepareExport {
-            request_id,
-            repository_id,
-            diff_id,
-            format,
-            layout,
-            file_selection,
-        } => (
-            request_id,
-            BlockingTask::PrepareExport(repository_id, diff_id, format, layout, file_selection),
-        ),
-        BridgeInput::ConfirmExport {
-            request_id,
-            export_target_id,
-            allow_inside_repository,
-        } => {
-            let job = manager.begin_export(&export_target_id, allow_inside_repository);
-            match job {
-                Ok(job) => {
-                    spawn_export(Arc::clone(&manager), job);
-                    return Ok((request_id, Ok(serde_json::json!({ "started": true })), None));
-                }
-                Err(error) => return Ok((request_id, Err(error), None)),
-            }
-        }
-        BridgeInput::CancelExport {
-            request_id,
-            export_target_id,
-        } => (request_id, BlockingTask::CancelExport(export_target_id)),
     };
     let result = tokio::task::spawn_blocking(move || run_task(&manager, task))
         .await
@@ -801,8 +588,6 @@ enum BlockingTask {
     OpenDiff(String, RevisionRef, RevisionRef, WorkingTreeGroup),
     Files(String, String, usize, usize),
     Preview(String, String, u32, ConflictPerspective, PreviewMode),
-    PrepareExport(String, String, ExportFormat, ExportLayout, FileSelection),
-    CancelExport(String),
 }
 enum TaskResult {
     Value(Value),
@@ -838,97 +623,15 @@ fn run_task(manager: &VersionControlManager, task: BlockingTask) -> anyhow::Resu
             manager.diff_files(&id, &diff, skip, limit)?
         }
         BlockingTask::Preview(id, diff, file, perspective, mode) => {
-            return Ok(TaskResult::Stream(PreviewStream::Text(manager.preview(
-                &id,
-                &diff,
-                file,
-                perspective,
-                mode,
-            )?)));
+            let content = manager.preview(&id, &diff, file, perspective, mode)?;
+            let stream = match mode {
+                PreviewMode::Patch => PreviewStream::Patch(content),
+                _ => PreviewStream::Text(content),
+            };
+            return Ok(TaskResult::Stream(stream));
         }
-        BlockingTask::PrepareExport(id, diff, format, layout, selection) => {
-            manager.prepare_export(&id, &diff, format, layout, selection)?
-        }
-        BlockingTask::CancelExport(id) => manager.cancel_export(&id)?,
     };
     Ok(TaskResult::Value(value))
-}
-
-fn spawn_export(manager: Arc<VersionControlManager>, job: ExportJob) {
-    tokio::spawn(async move {
-        let target_id = job.target_id.clone();
-        let event = tokio::task::spawn_blocking(move || run_export(job)).await;
-        manager.finish_export(&target_id);
-        let event = match event {
-            Ok(Ok(event)) => event,
-            Ok(Err(error)) => ExportEvent::Failed {
-                export_target_id: target_id,
-                error: error.to_string(),
-            },
-            Err(error) => ExportEvent::Failed {
-                export_target_id: target_id,
-                error: error.to_string(),
-            },
-        };
-        let _ = manager.events.send(event);
-    });
-}
-
-fn run_export(job: ExportJob) -> anyhow::Result<ExportEvent> {
-    let file_name = job
-        .path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("git-diff");
-    let temp = job
-        .path
-        .with_file_name(format!(".{file_name}.{}.tmp", job.target_id));
-    let result = (|| -> anyhow::Result<()> {
-        let file = File::create(&temp)?;
-        let mut writer = CancellableWriter {
-            inner: BufWriter::new(file),
-            cancelled: Arc::clone(&job.cancelled),
-        };
-        job.reader
-            .write_export(&job.diff, &job.options, &mut writer)?;
-        writer.flush()?;
-        writer.inner.get_ref().sync_all()?;
-        anyhow::ensure!(!job.cancelled.load(Ordering::Acquire), "export cancelled");
-        winrisef_platform::atomic_replace(&temp, &job.path)?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temp);
-        if job.cancelled.load(Ordering::Acquire) {
-            return Ok(ExportEvent::Cancelled {
-                export_target_id: job.target_id,
-            });
-        }
-        return Err(error);
-    }
-    Ok(ExportEvent::Complete {
-        export_target_id: job.target_id,
-        inside_repository: job.inside_repository,
-    })
-}
-
-struct CancellableWriter<W> {
-    inner: W,
-    cancelled: Arc<AtomicBool>,
-}
-impl<W: Write> Write for CancellableWriter<W> {
-    fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        if self.cancelled.load(Ordering::Acquire) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "export cancelled",
-            ));
-        }
-        self.inner.write(buffer)
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
 }
 
 fn random_id() -> anyhow::Result<String> {
@@ -936,13 +639,4 @@ fn random_id() -> anyhow::Result<String> {
     getrandom::fill(&mut bytes)
         .map_err(|error| anyhow::anyhow!("failed to create opaque id: {error}"))?;
     Ok(crate::certificate::format_hex(&bytes))
-}
-
-fn is_inside(path: &Path, root: &Path) -> bool {
-    let parent = path.parent().unwrap_or(path);
-    let normalized_parent = parent
-        .canonicalize()
-        .unwrap_or_else(|_| parent.to_path_buf());
-    let normalized_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    normalized_parent.starts_with(normalized_root)
 }
